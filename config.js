@@ -7,6 +7,10 @@ export { REPO_ROOT, repoPath };
 
 const USER_CONFIG_PATH = repoPath("user-config.json");
 
+// Lantai minimum MCap: token kecil (<1M) terlalu rawan rug, jadi tidak boleh
+// diset di bawah ini lewat menu maupun config.
+export const MIN_MCAP_FLOOR = 1_000_000;
+
 function readJsonIfExists(p) {
   if (!fs.existsSync(p)) return {};
   try {
@@ -27,7 +31,7 @@ export const config = {
 
   screening: {
     source: String(u.screeningSource || "meteora").toLowerCase(), // meteora | gmgn
-    minMcap: num(u.minMcap, 150_000),
+    minMcap: Math.max(MIN_MCAP_FLOOR, num(u.minMcap, MIN_MCAP_FLOOR)), // lantai 1 juta
     maxMcap: u.maxMcap === null ? null : num(u.maxMcap, 10_000_000),
     minTvl: num(u.minTvl, 10_000),
     maxTvl: u.maxTvl === null ? null : num(u.maxTvl, 1_000_000),
@@ -56,6 +60,13 @@ export const config = {
     minDistancePct: num(u.supertrendMinDistancePct, 0),
     // Buffer: ST dihitung dari candle yang sudah close (bukan yang jalan).
     closedCandleOnly: bool(u.supertrendClosedCandleOnly, true),
+    // "belum sentuh Supertrend": dalam N candle close terakhir, LOW harga tidak
+    // pernah menyentuh/menembus garis ST. Makin besar N, makin ketat.
+    // 0 = filter off.
+    untouchedCandles: num(u.supertrendUntouchedCandles, 10),
+    // Toleransi sentuhan (persen dari level ST) — ATR-based range sering
+    // "hampir" bersentuhan; 0 = harus benar-benar tidak melewati.
+    touchTolerancePct: num(u.supertrendTouchTolerancePct, 0),
   },
 
   order: {
@@ -70,7 +81,7 @@ export const config = {
   },
 
   exit: {
-    takeProfitPct: num(u.takeProfitPct, 5),
+    takeProfitPct: num(u.takeProfitPct, 10),
     stopLossPct: num(u.stopLossPct, -5),
     trailingEnabled: bool(u.trailingEnabled, true),
     trailingTriggerPct: num(u.trailingTriggerPct, 3),

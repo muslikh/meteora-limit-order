@@ -1,6 +1,6 @@
 // Telegram bot: polling + menu tombol (tanpa dependency).
 import fs from "fs";
-import { config } from "./config.js";
+import { config, MIN_MCAP_FLOOR } from "./config.js";
 import { log } from "./logger.js";
 import { getOverview, runScreeningCycle, runManagementCycle, deployForPool } from "./engine.js";
 import { activeOrders, closedOrders } from "./state.js";
@@ -47,6 +47,8 @@ const KEYS = {
   supertrendDirection: ["supertrend", "direction"],
   supertrendMinDistancePct: ["supertrend", "minDistancePct"],
   supertrendClosedCandleOnly: ["supertrend", "closedCandleOnly"],
+  supertrendUntouchedCandles: ["supertrend", "untouchedCandles"],
+  supertrendTouchTolerancePct: ["supertrend", "touchTolerancePct"],
   minMcap: ["screening", "minMcap"],
   maxMcap: ["screening", "maxMcap"],
   minTvl: ["screening", "minTvl"],
@@ -80,9 +82,26 @@ function getVal(name) {
   const [s, f] = KEYS[name] || [];
   return s ? config[s][f] : undefined;
 }
+// Batas bawah per key (lewat menu TIDAK boleh di bawah ini)
+const MIN_VALUES = {
+  minMcap: MIN_MCAP_FLOOR,   // 1 juta
+  minTvl: 1000,
+  minVolume: 0,
+  minBins: 1,
+  maxOrders: 1,
+};
+const MAX_VALUES = { stopLossPct: 0 };
+
 function setVal(name, value) {
   const [s, f] = KEYS[name] || [];
   if (!s) return false;
+  // clamp ke batas aman — user input lewat chat tidak bisa menembus lantai
+  if (value != null && Number.isFinite(Number(value))) {
+    const min = MIN_VALUES[name];
+    const max = MAX_VALUES[name];
+    if (min != null) value = Math.max(min, Number(value));
+    if (max != null) value = Math.min(max, Number(value));
+  }
   config[s][f] = value;
   persist();
   return true;
@@ -119,7 +138,7 @@ function renderMenu(page = "main") {
     rows.push([btn("🔎 Screen sekarang", "act:screen"), btn("📂 Orders", "act:orders")]);
     rows.push([btn("🛡️ Status", "act:status"), btn("📉 Manage (cek TP/SL)", "act:manage")]);
   } else if (page === "screening") {
-    rows.push([inputBtn("minMcap", "Min MCap $"), inputBtn("maxMcap", "Max MCap $")]);
+    rows.push([inputBtn("minMcap", "Min MCap $ (≥1M)"), inputBtn("maxMcap", "Max MCap $")]);
     rows.push([inputBtn("minTvl", "Min TVL $"), inputBtn("maxTvl", "Max TVL $")]);
     rows.push([inputBtn("minVolume", "Min Volume $")]);
     rows.push([inputBtn("minHolders", "Min Holders"), inputBtn("minTokenAgeHours", "Min Age (h)")]);
@@ -136,6 +155,8 @@ function renderMenu(page = "main") {
     rows.push([btn(`Arah ST: ${config.supertrend.direction}`, "cfg:toggleVal:supertrendDirection:bullish:any")]);
     rows.push([inputBtn("supertrendMinDistancePct", "Min jarak ke ST (%)", 2)]);
     rows.push([btn(`Candle close-only: ${config.supertrend.closedCandleOnly ? "on" : "off"}`, "cfg:toggle:supertrendClosedCandleOnly")]);
+    rows.push([inputBtn("supertrendUntouchedCandles", "Belum sentuh ST (N candle)", 0)]);
+    rows.push([inputBtn("supertrendTouchTolerancePct", "Toleransi sentuh (%)", 2)]);
     rows.push([btn("⬅️ Main", "cfg:page:main"), btn("🔄 Refresh", "cfg:page:indicators")]);
   } else if (page === "order") {
     rows.push([inputBtn("orderAmountSol", "Amount (SOL)", 3), inputBtn("maxOrders", "Max orders")]);
@@ -282,7 +303,10 @@ async function handleMessage(msg) {
       return sendMessage(`Nilai "${text}" tidak valid — harus angka.`);
     }
     setVal(name, v);
-    return sendMessage(`✅ ${name} = ${fmt(v)}`, [[btn("⬅️ Menu", "cfg:page:main")]]);
+    const applied = getVal(name);
+    const note = v != null && applied != null && Number(applied) !== Number(v)
+      ? `\n(nilai disesuaikan ke ${fmt(applied)} — batas minimum)` : "";
+    return sendMessage(`✅ ${name} = ${fmt(applied)}${note}`, [[btn("⬅️ Menu", "cfg:page:main")]]);
   }
 
   if (text === "/start" || text === "/menu") {

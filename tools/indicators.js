@@ -167,3 +167,49 @@ export function computeRsi(candles, period = 14) {
   const rs = avgGain / avgLoss;
   return 100 - 100 / (1 + rs);
 }
+
+/**
+ * Cek apakah harga BELUM pernah menyentuh/menembus garis Supertrend dalam
+ * `lookback` candle terakhir (yang sudah close).
+ *
+ * Aturan: pada tiap candle i di rentang lookback, low(i) harus DI ATAS garis ST(i).
+ * Kalau ada satu candle saja yang low-nya <= ST, dianggap "sudah sentuh".
+ *
+ * @param {Array} candles  candle hasil resample (punya high/low/close)
+ * @param {Array} series   series Supertrend [{time, value, direction}]
+ * @param {number} lookback jumlah candle ke belakang yang dicek
+ * @param {number} tolerancePct toleransi sentuhan dalam persen (0 = ketat)
+ * @returns {{untouched:boolean, touchedIndex:number|null, minGapPct:number|null, checked:number}}
+ */
+export function checkUntouchedSupertrend(candles, series, lookback = 10, tolerancePct = 0) {
+  if (!Array.isArray(candles) || !Array.isArray(series) || !series.length) {
+    return { untouched: false, touchedIndex: null, minGapPct: null, checked: 0 };
+  }
+  // series dan candles punya time yang sama (series mulai setelah periode ATR)
+  const byTime = new Map(series.map((s) => [s.time, s]));
+  const aligned = candles.filter((c) => byTime.has(c.time)).map((c) => ({ c, st: byTime.get(c.time) }));
+  const n = Math.max(0, Math.min(Number(lookback) || 0, aligned.length));
+  if (n === 0) return { untouched: true, touchedIndex: null, minGapPct: null, checked: 0 };
+
+  const slice = aligned.slice(-n);
+  let touched = null;
+  let minGapPct = null;
+  const tol = Math.abs(Number(tolerancePct) || 0) / 100;
+
+  for (let i = 0; i < slice.length; i++) {
+    const { c, st } = slice[i];
+    const level = st.value * (1 - tol);
+    const gapPct = st.value > 0 ? ((c.low - st.value) / st.value) * 100 : null;
+    if (gapPct != null && (minGapPct == null || gapPct < minGapPct)) minGapPct = gapPct;
+    if (c.low <= level) {
+      touched = aligned.length - slice.length + i;
+      break;
+    }
+  }
+  return {
+    untouched: touched == null,
+    touchedIndex: touched,
+    minGapPct: minGapPct != null ? Number(minGapPct.toFixed(3)) : null,
+    checked: slice.length,
+  };
+}

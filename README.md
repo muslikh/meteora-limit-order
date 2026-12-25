@@ -15,6 +15,10 @@ batas ATAS  range  = batas bawah + spreadPct% (default 2%)
 binsAbove          = 0  → semua likuiditas di bawah harga (limit buy)
 ```
 
+Filter tambahan: **harga belum boleh pernah menyentuh garis ST** dalam N candle
+terakhir (`untouchedCandles`, default 10). Ini memisahkan "masih di kaki trend"
+dari "entry telat". Toleransi sentuhan bisa diatur (`touchTolerancePct`).
+
 Kalau harga sekarang masih di atas ST, jarak `(harga − ST)` dibagi `binStep`
 menjadi `binsBelow` (di-clamp `minBins..maxBins`). Order terisi saat harga
 turun menyentuh level ST.
@@ -43,10 +47,10 @@ monitor → TP / SL / trailing  → closePosition + claimSwapFee
 
 | Halaman | Isi |
 |---|---|
-| 🎯 Limit Order | min/max MCap, min/max TVL, min Volume, min Holders, min/max Age, screening limit |
-| ⚙️ Indikator | timeframe 5m/15m/1h/4h, spread di atas ST, arah ST (bullish/any), min jarak ke ST, closed-candle-only |
+| 🎯 Limit Order | **min MCap (lantai 1 juta)**, max MCap, min/max TVL, min Volume, min Holders, min/max Age, screening limit |
+| ⚙️ Indikator | timeframe 5m/15m/1h/4h, spread di atas ST, arah ST, min jarak ke ST, closed-candle-only, **belum sentuh ST (N candle)**, toleransi sentuh % |
 | 💰 Order | amount SOL, max orders, min/max bins, cooldown, strategi (bid_ask/spot), auto deploy on/off |
-| 🎚️ Exit | TP %, SL %, trailing on/off + trigger/drop, auto swap, auto claim |
+| 🎚️ Exit | **TP 10%** (default), SL %, trailing on/off + trigger/drop, auto swap, auto claim |
 | ⏱️ Schedule | interval screening/management, gas reserve, trading on/off |
 
 Tombol aksi: `🔎 Screen sekarang`, `📂 Orders`, `🛡️ Status`, `📉 Manage (cek TP/SL)`.

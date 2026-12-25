@@ -3,7 +3,7 @@
 import { config } from "./config.js";
 import { log } from "./logger.js";
 import { screenPools } from "./tools/screening.js";
-import { getSupertrend, normalizeTimeframe, TIMEFRAMES } from "./tools/indicators.js";
+import { getSupertrend, normalizeTimeframe, TIMEFRAMES, checkUntouchedSupertrend } from "./tools/indicators.js";
 import { computeRange } from "./tools/range.js";
 import { deployLimitBuy, closePosition, claimFee, loadPool, getWallet } from "./tools/dlmm.js";
 import { activeOrders, addOrder, updateOrder, closeOrder, closedOrders } from "./state.js";
@@ -42,6 +42,23 @@ export async function evaluateCandidate(candidate) {
     return { ok: false, reason: `supertrend ${direction} (butuh bullish)` };
   }
 
+  // ── Filter "belum sentuh Supertrend" ──────────────────────────────
+  // Harga harus BELUM pernah turun menyentuh garis ST dalam N candle terakhir.
+  // Ini yang memisahkan "masih di kaki trend" (entry bagus) dari "sudah di
+  // dekat/bawah ST" (entry telat).
+  let untouchedInfo = null;
+  const lookback = Number(st.untouchedCandles || 0);
+  if (lookback > 0) {
+    untouchedInfo = checkUntouchedSupertrend(ind.candles, ind.series, lookback, st.touchTolerancePct);
+    if (!untouchedInfo.untouched) {
+      return {
+        ok: false,
+        reason: `harga sudah sentuh ST dalam ${lookback} candle (min gap ${untouchedInfo.minGapPct}%)`,
+        untouched: untouchedInfo,
+      };
+    }
+  }
+
   const binStep = Number(candidate.binStep || 20);
   const range = computeRange({ price, supertrend: stVal, binStep });
   if (range.reason) return { ok: false, reason: range.reason, range };
@@ -51,6 +68,7 @@ export async function evaluateCandidate(candidate) {
     price, supertrend: stVal, direction, timeframe: tf,
     range, binStep,
     candles: ind.candleCount,
+    untouched: untouchedInfo,
   };
 }
 
