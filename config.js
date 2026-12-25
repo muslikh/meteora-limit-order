@@ -1,0 +1,104 @@
+// Config untuk bot limit order Meteora.
+// Semua nilai bisa diubah lewat user-config.json (dan dari menu Telegram).
+import fs from "fs";
+import { REPO_ROOT, repoPath } from "./repo-root.js";
+
+export { REPO_ROOT, repoPath };
+
+const USER_CONFIG_PATH = repoPath("user-config.json");
+
+function readJsonIfExists(p) {
+  if (!fs.existsSync(p)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, ""));
+  } catch (e) {
+    throw new Error(`${p} bukan JSON valid (${e.message}). Perbaiki dulu.`);
+  }
+}
+
+const u = readJsonIfExists(USER_CONFIG_PATH);
+const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+const bool = (v, d) => (v === undefined ? d : !!v);
+
+export const config = {
+  wallet: {
+    baseAsset: String(u.baseAsset || "SOL").toUpperCase(), // SOL | USDC
+  },
+
+  screening: {
+    source: String(u.screeningSource || "meteora").toLowerCase(), // meteora | gmgn
+    minMcap: num(u.minMcap, 150_000),
+    maxMcap: u.maxMcap === null ? null : num(u.maxMcap, 10_000_000),
+    minTvl: num(u.minTvl, 10_000),
+    maxTvl: u.maxTvl === null ? null : num(u.maxTvl, 1_000_000),
+    minVolume: num(u.minVolume, 1_000),
+    minHolders: num(u.minHolders, 200),
+    minTokenAgeHours: num(u.minTokenAgeHours, 2),
+    maxTokenAgeHours: u.maxTokenAgeHours === null ? null : num(u.maxTokenAgeHours, 0), // 0 = tidak dibatasi (pool age di API = umur pool, bukan token)
+    minFeeTvlRatio: num(u.minFeeTvlRatio, 0.01),
+    quoteAssets: Array.isArray(u.quoteAssets) ? u.quoteAssets : ["SOL", "USDC"],
+    maxBundlerPct: num(u.maxBundlerPct, 40),
+    maxTop10Pct: num(u.maxTop10Pct, 60),
+    enrichLimit: num(u.enrichLimit, 20),
+  },
+
+  // ── Inti fitur: range order dipatok ke Supertrend ──
+  supertrend: {
+    timeframe: String(u.supertrendTimeframe || "15_MINUTE").toUpperCase(), // 5_MINUTE | 15_MINUTE | 1_HOUR | 4_HOUR
+    // Batas BAWAH range = level Supertrend (harga acuan).
+    // Batas ATAS range = ST + spreadPct% (default 2%) supaya order tetap kena
+    // walau harga sedikit naik sebelum turun.
+    spreadPct: num(u.supertrendSpreadPct, 2),
+    // Filter arah: "bullish" = hanya saat ST naik, "any" = abaikan arah.
+    direction: String(u.supertrendDirection || "bullish").toLowerCase(),
+    // Minimal jarak harga sekarang ke ST (%) — kalau terlalu dekat, range jadi
+    // sempit dan bins < 1. 0 = tidak dicek.
+    minDistancePct: num(u.supertrendMinDistancePct, 0),
+    // Buffer: ST dihitung dari candle yang sudah close (bukan yang jalan).
+    closedCandleOnly: bool(u.supertrendClosedCandleOnly, true),
+  },
+
+  order: {
+    amountSol: num(u.orderAmountSol ?? u.deployAmountSol, 0.1), // ukuran order (base asset)
+    binsAbove: num(u.orderBinsAbove, 0), // limit BUY: 0 bins di atas harga
+    minBins: num(u.orderMinBins, 1),
+    maxBins: num(u.orderMaxBins, 69),
+    maxOrders: num(u.maxOrders, 3),
+    cooldownMinutes: num(u.orderCooldownMinutes, 30),
+    slippagePct: num(u.orderSlippagePct, 1),
+    strategyType: String(u.orderStrategy || "bid_ask").toLowerCase(), // bid_ask | spot
+  },
+
+  exit: {
+    takeProfitPct: num(u.takeProfitPct, 5),
+    stopLossPct: num(u.stopLossPct, -5),
+    trailingEnabled: bool(u.trailingEnabled, true),
+    trailingTriggerPct: num(u.trailingTriggerPct, 3),
+    trailingDropPct: num(u.trailingDropPct, 1.5),
+    autoSwap: bool(u.autoSwap, true), // swap hasil saat close
+    autoClaim: bool(u.autoClaim, false),
+    minProfitSwapUsd: num(u.minProfitSwapUsd, 0.5),
+  },
+
+  schedule: {
+    screeningIntervalMin: num(u.screeningIntervalMin, 15),
+    managementIntervalMin: num(u.managementIntervalMin, 5),
+    autoDeploy: bool(u.autoDeploy, false), // false = manual lewat Telegram
+    autoTradingEnabled: bool(u.autoTradingEnabled, true),
+  },
+
+  risk: {
+    gasReserve: num(u.gasReserve, 0.02),
+    maxDeployTotal: num(u.maxDeployTotal, 1),
+  },
+
+  telegram: {
+    pollTimeoutSec: num(u.telegramPollTimeoutSec, 30),
+  },
+
+  ui: {
+    dryRun: process.env.DRY_RUN === "true",
+  },
+};
+
+export default config;

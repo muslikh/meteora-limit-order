@@ -1,0 +1,25 @@
+{
+  "name": "meteora-limit-order",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Meteora DLMM limit-order bot — Supertrend-anchored ranges, auto TP/SL/swap",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js && node --check tools/*.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@meteora-ag/dlmm": "1.9.4",
+    "@meteora-ag/dlmm-pro-sdk": "^0.1.4",
+    "@solana/spl-token": "^0.3.11",
+    "@solana/web3.js": "^1.95.0",
+    "bn.js": "^5.2.1",
+    "bs58": "^5.0.0",
+    "dotenv": "^17.3.1",
+    "node-cron": "^3.0.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

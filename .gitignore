@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+logs/
+*.log
+orders.json
+user-config.json
+.tg-offset
+.cache/
