@@ -20,24 +20,34 @@ const holderOf = (t) => num(t?.holders);
 const mcapOf = (t) => num(t?.market_cap ?? t?.fdv ?? 0);
 
 /** Ambil kandidat pool DLMM sesuai filter config. */
-export async function screenPools({ limit = 20, pages = 3 } = {}) {
+export async function screenPools({ limit = 20, pages = 10 } = {}) {
   const s = config.screening;
+  // API memaksa page_size=10 (limit diabaikan), jadi ambil beberapa halaman.
+  // pages default 8 → ~80 pool teratas by volume 24h.
   let rows = [];
+  const wantPages = Math.max(1, Math.min(30, Number(pages) || 8));
   try {
-    const r = await getJson(`${API}/pools?page=1&limit=50&sort_by=volume_24h:desc`);
-    rows = Array.isArray(r?.data) ? r.data : [];
+    for (let page = 1; page <= wantPages; page++) {
+      const r = await getJson(`${API}/pools?page=${page}&sort_by=volume_24h:desc`);
+      const data = Array.isArray(r?.data) ? r.data : [];
+      if (!data.length) break;
+      rows.push(...data);
+      if (data.length < 10) break;
+    }
   } catch (e) {
     log("screen_warn", `meteora pools gagal: ${e.message}`);
-    return { candidates: [], total: 0, filtered_examples: [{ name: "api", reason: e.message }] };
+    if (!rows.length) return { candidates: [], total: 0, filtered_examples: [{ name: "api", reason: e.message }] };
   }
 
   const candidates = [];
   const filtered = [];
   const quoteSyms = new Set((s.quoteAssets || ["SOL", "USDC"]).map((q) => String(q).toUpperCase()));
 
+  const seen = new Set();
   for (const p of rows) {
     const addr = p.address;
-    if (!addr) continue;
+    if (!addr || seen.has(addr)) continue;
+    seen.add(addr);
     const vol24 = num(p.volume?.["24h"]);
     const tvl = num(p.tvl);
     const x = p.token_x || {};
