@@ -5,7 +5,13 @@
 //   sdk.getPriceOfBinByBinId(binId, binStep)
 
 import { Connection, Keypair, PublicKey, ComputeBudgetProgram } from "@solana/web3.js";
-import DLMMPkg, { StrategyType, getPriceOfBinByBinId } from "@meteora-ag/dlmm";
+// @meteora-ag/dlmm 1.9.17: build ESM-nya `import { BN } from "@coral-xyz/anchor"` (CJS)
+// → Node 23 melempar SyntaxError. Muat lewat require() supaya pakai build CJS.
+import { createRequire } from "module";
+const _require = createRequire(import.meta.url);
+const DLMMPkg = _require("@meteora-ag/dlmm");
+const StrategyType = DLMMPkg.StrategyType;
+const getPriceOfBinByBinId = DLMMPkg.getPriceOfBinByBinId;
 import BN from "bn.js";
 import bs58 from "bs58";
 import { createRotatingConnection } from "./rpc-rotator.js";

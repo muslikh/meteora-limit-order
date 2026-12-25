@@ -78,6 +78,9 @@ export const config = {
     cooldownMinutes: num(u.orderCooldownMinutes, 30),
     slippagePct: num(u.orderSlippagePct, 1),
     strategyType: String(u.orderStrategy || "bid_ask").toLowerCase(), // bid_ask | spot
+    // native = limit order DLMM asli (placeLimitOrder, bid/ask per bin)
+    // lp     = emulasi lama: posisi LP single-sided (deployLimitBuy)
+    mode: String(u.orderMode || "native").toLowerCase(),
   },
 
   exit: {

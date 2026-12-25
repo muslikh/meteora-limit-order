@@ -1,0 +1,160 @@
+// Limit order NATIVE Meteora DLMM (bukan emulasi LP single-sided).
+// SDK @meteora-ag/dlmm >= 1.9.17: pool.placeLimitOrder / cancelLimitOrder /
+// closeLimitOrderIfEmpty / getLimitOrderByUserAndLbPair / quoteCreateLimitOrder.
+//
+// Model on-chain: limit_order account adalah KEYPAIR baru (IDL: signer: true),
+// jadi tiap order punya keypair sendiri + kepemilikan owner di dalamnya.
+
+import { Keypair, PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
+import { log } from "../logger.js";
+import { config } from "../config.js";
+import { getConnection, getWallet, loadPool, invalidatePool, applyPriorityFee } from "./dlmm.js";
+
+async function sendAndConfirm(tx, signers, label) {
+  const conn = getConnection();
+  applyPriorityFee(tx);
+  tx.feePayer = getWallet().publicKey;
+  const bh = await conn.getLatestBlockhash();
+  tx.recentBlockhash = bh.blockhash;
+  tx.sign(...signers);
+  const raw = tx.serialize();
+  const sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 3 });
+  log("tx", `${label || "tx"} sent ${sig}`);
+  const res = await conn.confirmTransaction({ signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight }, "confirmed");
+  if (res.value?.err) throw new Error(`tx gagal: ${JSON.stringify(res.value.err)}`);
+  return sig;
+}
+
+/**
+ * Pasang limit order native.
+ *
+ * @param {object} p
+ * @param {string} p.poolAddress          pool DLMM (LBUZKhRx...)
+ * @param {boolean} p.isAskSide           true = jual base (ask), false = beli base (bid)
+ * @param {Array<{id:number, amount:number|BN}>} p.bins  bin id + amount (raw units)
+ * @param {boolean} [p.relative]          true → bin.id relatif ke active bin
+ * @param {number} [p.maxActiveBinSlippage=0]
+ * @returns {{limitOrder:string, nftSanity?:string, tx:string, bins:object[], isAskSide:boolean, activeBin:number}}
+ */
+export async function placeLimitOrderNative({ poolAddress, isAskSide = false, bins, relative = true, maxActiveBinSlippage = 0 }) {
+  const { pool, activeBin, binStep, price } = await loadPool(poolAddress);
+  const wallet = getWallet();
+  const limitOrder = Keypair.generate();
+
+  const parsedBins = (bins || [])
+    .map((b) => ({ id: Math.round(Number(b.id)), amount: new BN(String(b.amount)) }))
+    .filter((b) => Number.isFinite(b.id) && b.amount.gtn(0));
+  if (!parsedBins.length) throw new Error("bins kosong — tidak ada yang bisa dipasang");
+
+  const params = {
+    isAskSide: Boolean(isAskSide),
+    relativeBin: relative ? { activeId: activeBin.binId, maxActiveBinSlippage } : null,
+    bins: parsedBins,
+  };
+
+  // quote biar tidak kejebak rent
+  let quote = null;
+  try {
+    quote = await pool.quoteCreateLimitOrder({
+      bins: parsedBins,
+      relativeBin: relative ? { activeId: activeBin.binId } : undefined,
+    });
+  } catch (e) {
+    log("lo", `quoteCreateLimitOrder gagal (lanjut): ${e.message}`);
+  }
+
+  const tx = await pool.placeLimitOrder({
+    owner: wallet.publicKey,
+    payer: wallet.publicKey,
+    sender: wallet.publicKey,
+    limitOrder: limitOrder.publicKey,
+    params,
+  });
+
+  const sig = await sendAndConfirm(tx, [wallet, limitOrder], `placeLimitOrder ${poolAddress.slice(0, 8)}`);
+  invalidatePool(poolAddress);
+  log("lo", `limit-order ${isAskSide ? "ASK" : "BID"} ${poolAddress.slice(0, 8)} ${parsedBins.length} bin active ${activeBin.binId} ${sig}`);
+
+  return {
+    limitOrder: limitOrder.publicKey.toString(),
+    limitOrderSecret: bs58Encode(limitOrder.secretKey), // perlu utk cancel/close nanti
+    tx: sig,
+    isAskSide: Boolean(isAskSide),
+    activeBin: activeBin.binId,
+    binStep,
+    price,
+    bins: parsedBins.map((b) => ({ id: b.id, amount: b.amount.toString() })),
+    quote,
+  };
+}
+
+// base58 tanpa import tambahan (bs58 sudah dependency dlmm.js)
+import bs58 from "bs58";
+function bs58Encode(buf) { return bs58.encode(Buffer.from(buf)); }
+
+/** Batalkan limit order (sebagian atau semua bin). */
+export async function cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds }) {
+  const { pool } = await loadPool(poolAddress);
+  const wallet = getWallet();
+  const tx = await pool.cancelLimitOrder({
+    limitOrderPubkey: new PublicKey(limitOrderAddress),
+    owner: wallet.publicKey,
+    rentReceiver: wallet.publicKey,
+    binIds: (binIds || []).map((n) => Math.round(Number(n))),
+  });
+  const signers = [wallet];
+  const sig = await sendAndConfirm(tx, signers, `cancelLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+  invalidatePool(poolAddress);
+  return { tx: sig };
+}
+
+/** Tutup akun limit order kalau semua bin sudah kosong (reclaim rent). */
+export async function closeLimitOrderNative({ poolAddress, limitOrderAddress }) {
+  const { pool } = await loadPool(poolAddress);
+  const wallet = getWallet();
+  const tx = await pool.closeLimitOrderIfEmpty({
+    limitOrder: new PublicKey(limitOrderAddress),
+    owner: wallet.publicKey,
+    rentReceiver: wallet.publicKey,
+  });
+  const sig = await sendAndConfirm(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+  invalidatePool(poolAddress);
+  return { tx: sig };
+}
+
+/** Daftar limit order milik wallet di satu pool. */
+export async function getLimitOrdersNative(poolAddress) {
+  const { pool } = await loadPool(poolAddress);
+  const wallet = getWallet();
+  const list = await pool.getLimitOrderByUserAndLbPair(wallet.publicKey).catch(() => []);
+  return (list || []).map((x) => {
+    const d = x.limitOrderData || {};
+    const binData = d.limitOrderBinData || [];
+    return {
+      limitOrder: x.publicKey.toString(),
+      ...d,
+      // SDK menaruh per-bin di limitOrderBinData (bukan binIds/bins)
+      binIds: binData.map((b) => b.binId).filter(Number.isFinite),
+      openBinIds: binData.filter((b) => !b.empty && Number(b.unfilledAmountX) + Number(b.unfilledAmountY) > 0).map((b) => b.binId),
+      totalUnfilledX: d.totalUnfilledAmountX,
+      totalUnfilledY: d.totalUnfilledAmountY,
+    };
+  });
+}
+
+// ── helper: ubah jumlah token (human) ke raw units untuk bin tertentu ────────
+export function humanToRaw(amountHuman, decimals) {
+  const n = Number(amountHuman);
+  if (!Number.isFinite(n) || n <= 0) return new BN(0);
+  // hindari floating error: kalikan dulu baru bulatkan
+  return new BN(Math.round(n * 10 ** Number(decimals || 0)).toString());
+}
+
+export default {
+  placeLimitOrderNative,
+  cancelLimitOrderNative,
+  closeLimitOrderNative,
+  getLimitOrdersNative,
+  humanToRaw,
+};

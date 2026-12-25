@@ -6,6 +6,7 @@ import { screenPools } from "./tools/screening.js";
 import { getSupertrend, normalizeTimeframe, TIMEFRAMES, checkUntouchedSupertrend } from "./tools/indicators.js";
 import { computeRange } from "./tools/range.js";
 import { deployLimitBuy, closePosition, claimFee, loadPool, getWallet } from "./tools/dlmm.js";
+import { placeLimitOrderNative, cancelLimitOrderNative, closeLimitOrderNative, getLimitOrdersNative, humanToRaw } from "./tools/limitOrderNative.js";
 import { activeOrders, addOrder, updateOrder, closeOrder, closedOrders } from "./state.js";
 
 const inFlight = new Set();
@@ -72,6 +73,69 @@ export async function evaluateCandidate(candidate) {
   };
 }
 
+
+/**
+ * Deploy order untuk satu kandidat.
+ * Mode "native" (default): limit order NATIVE DLMM — pasang bid/ask di bin tertentu.
+ * Mode "lp": emulasi lama, posisi LP single-sided (deployLimitBuy).
+ */
+export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
+  const mode = String(config.order.mode || "native").toLowerCase();
+  const quote = String(config.wallet.baseAsset || "SOL").toUpperCase();
+
+  if (mode !== "native") {
+    const res = await deployLimitBuy({
+      poolAddress,
+      binsBelow: ev.range.binsBelow,
+      binsAbove: ev.range.binsAbove,
+      amountBase,
+      strategy: config.order.strategyType,
+    });
+    return { ...res, mode: "lp" };
+  }
+
+  const { pool, activeBin, binStep } = await loadPool(poolAddress);
+  const xSym = String(pool.tokenX.mint.symbol || "").toUpperCase();
+  const ySym = String(pool.tokenY.mint.symbol || "").toUpperCase();
+  const quoteIsY = ySym === quote || (xSym !== quote && false);
+
+  // Orientasi deposit:
+  //  - quote di tokenY  → bid side (deposit Y), isi bin DI BAWAH harga (id negatif)
+  //  - quote di tokenX  → ask side (deposit X), isi bin DI ATAS harga (id positif);
+  //    saat harga naik ke bin itu, X ditukar jadi base (base murah per X).
+  const isAskSide = !quoteIsY;
+  const depositMint = quoteIsY ? pool.tokenY.mint : pool.tokenX.mint;
+  const totalRaw = humanToRaw(amountBase, Number(depositMint.decimals));
+
+  const nBins = Math.max(1, Math.min(Number(config.order.maxBins || 69), Number(ev.range.binsBelow) || 1));
+  const perBin = totalRaw.divn(nBins);
+  if (perBin.isZero()) throw new Error(`amount ${amountBase} ${quote} terlalu kecil untuk ${nBins} bin`);
+
+  const bins = [];
+  for (let i = 0; i < nBins; i++) {
+    bins.push({ id: isAskSide ? (i + 1) : -(i + 1), amount: perBin.toString() });
+  }
+  bins.sort((a, b) => a.id - b.id); // SDK minta ascending
+
+  const res = await placeLimitOrderNative({
+    poolAddress,
+    isAskSide,
+    bins,
+    relative: true,
+  });
+
+  return {
+    ...res,
+    mode: "native",
+    side: isAskSide ? "ask" : "bid",
+    position: res.limitOrder,   // dipakai sebagai kunci state (cancel target)
+    binIds: bins.map((b) => b.id),
+    binsBelow: isAskSide ? 0 : nBins,
+    binsAbove: isAskSide ? nBins : 0,
+    binStep,
+  };
+}
+
 /** Cari order yang bisa dipasang sekarang. */
 export async function runScreeningCycle({ silent = false } = {}) {
   if (!config.schedule.autoTradingEnabled) {
@@ -105,14 +169,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
         log("screen", `${c.name}: OK → ST ${ev.supertrend.toFixed(6)} price ${ev.price.toFixed(6)} bins ${ev.range.binsBelow}`);
         continue;
       }
-      // auto deploy
-      const res = await deployLimitBuy({
-        poolAddress: c.pool,
-        binsBelow: ev.range.binsBelow,
-        binsAbove: ev.range.binsAbove,
-        amountBase: config.order.amountSol,
-        strategy: config.order.strategyType,
-      });
+      // auto deploy — limit order NATIVE (mode=single-sided LP kalau config.order.mode = "lp")
+      const res = await deployOrder({ poolAddress: c.pool, candidate: c, ev, amountBase: config.order.amountSol });
       addOrder({
         ...res,
         name: c.name, mint,
@@ -123,7 +181,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         highestPnlPct: 0,
       });
       results.push({ name: c.name, pool: c.pool, ok: true, deployed: true, position: res.position, tx: res.tx, ...ev });
-      log("deploy", `AUTO DEPLOY ${c.name} pos ${res.position.slice(0, 8)} binsBelow ${res.binsBelow}`);
+      log("deploy", `AUTO DEPLOY ${c.name} ${res.mode} ${(res.position||"").slice(0, 8)} binsBelow ${res.binsBelow}`);
     } catch (e) {
       log("deploy_error", `${c.name}: ${e.message}`);
       results.push({ name: c.name, pool: c.pool, ok: false, reason: e.message });
@@ -132,6 +190,30 @@ export async function runScreeningCycle({ silent = false } = {}) {
     }
   }
   return { total, candidates: candidates.length, filtered_examples, results };
+}
+
+
+/** Tutup limit order native: cancel semua bin lalu close akun (reclaim rent). */
+export async function closeNativeOrder({ poolAddress, limitOrderAddress, order = null }) {
+  const txs = [];
+  let binIds = order?.binIds;
+  if (!binIds || !binIds.length) {
+    // ambil dari on-chain
+    const list = await getLimitOrdersNative(poolAddress);
+    const mine = list.find((x) => x.limitOrder === limitOrderAddress);
+    binIds = (mine?.binIds || mine?.bins?.map((b) => b.id) || []).map((n) => Number(n));
+  }
+  if (binIds.length) {
+    const c = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
+    txs.push(c.tx);
+  }
+  try {
+    const cl = await closeLimitOrderNative({ poolAddress, limitOrderAddress });
+    txs.push(cl.tx);
+  } catch (e) {
+    log("exit", `closeLimitOrderIfEmpty dilewati: ${e.message}`);
+  }
+  return { txs };
 }
 
 /** Monitor order aktif: hitung PnL kasar, cek TP/SL/trailing. */
@@ -158,7 +240,9 @@ export async function runManagementCycle() {
       }
 
       if (shouldClose) {
-        const res = await closePosition({ positionAddress: o.position, poolAddress: o.pool });
+        const res = o.mode === "native"
+          ? await closeNativeOrder({ poolAddress: o.pool, limitOrderAddress: o.limitOrder || o.position, order: o })
+          : await closePosition({ positionAddress: o.position, poolAddress: o.pool });
         closeOrder(o.id, shouldClose, { txs: res.txs, pnlPct: Number(pnlPct.toFixed(2)) });
         reports.push({ id: o.id, name: o.name, closed: shouldClose, pnlPct: Number(pnlPct.toFixed(2)), txs: res.txs });
         log("exit", `${o.name} closed by ${shouldClose} pnl ${pnlPct.toFixed(2)}%`);
@@ -183,13 +267,8 @@ export async function deployForPool(pool, { amount = null } = {}) {
   const range = computeRange({ price: ind.price, supertrend: ind.supertrend.value, binStep: binStep || 20 });
   if (range.reason) throw new Error(range.reason);
 
-  const res = await deployLimitBuy({
-    poolAddress: address,
-    binsBelow: range.binsBelow,
-    binsAbove: range.binsAbove,
-    amountBase: amount ?? config.order.amountSol,
-    strategy: config.order.strategyType,
-  });
+  const ev = { range, price: ind.price, supertrend: ind.supertrend.value, timeframe: tf, direction: ind.supertrend.direction };
+  const res = await deployOrder({ poolAddress: address, candidate: pool, ev, amountBase: amount ?? config.order.amountSol });
   const rec = addOrder({
     ...res, name, mint: mintToUse, supertrend: ind.supertrend.value, timeframe: tf,
     entryPrice: ind.price, takeProfitPct: config.exit.takeProfitPct,

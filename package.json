@@ -10,7 +10,7 @@
     "test": "node --test test/"
   },
   "dependencies": {
-    "@meteora-ag/dlmm": "1.9.4",
+    "@meteora-ag/dlmm": "^1.9.17",
     "@meteora-ag/dlmm-pro-sdk": "^0.1.4",
     "@solana/spl-token": "^0.3.11",
     "@solana/web3.js": "^1.95.0",
