@@ -153,3 +153,23 @@ export async function fetchWithHeliusRotation(walletAddress, heliusKeysStr) {
   // If all failed, throw an error
   throw new Error(`Helius API failed after trying ${keys.length} keys.`);
 }
+
+/**
+ * FIX: koneksi PIN ke SATU endpoint, tanpa rotasi.
+ * Rotasi round-robin aman untuk read, tapi FATAL untuk alur transaksi:
+ * getLatestBlockhash bisa dari node A sementara send/confirm ke node B yang
+ * belum melihat blockhash itu → "block height exceeded" / signature not found.
+ * Semua jalur kirim tx WAJIB pakai koneksi ini.
+ */
+let _pinned = null;
+export function getPinnedConnection(rpcEnvStr) {
+  if (_pinned) return _pinned;
+  const urls = parseList(rpcEnvStr, "https://api.mainnet-beta.solana.com");
+  _pinned = new Connection(urls[0], {
+    commitment: "confirmed",
+    confirmTransactionInitialTimeout: 90000,
+    disableRetryOnRateLimit: false,
+  });
+  _pinned._disableBlockhashCaching = true;
+  return _pinned;
+}

@@ -14,7 +14,7 @@ const StrategyType = DLMMPkg.StrategyType;
 const getPriceOfBinByBinId = DLMMPkg.getPriceOfBinByBinId;
 import BN from "bn.js";
 import bs58 from "bs58";
-import { createRotatingConnection } from "./rpc-rotator.js";
+import { createRotatingConnection, getPinnedConnection } from "./rpc-rotator.js";
 import { log } from "../logger.js";
 import { config } from "../config.js";
 import { toRawAmount } from "../amount.js";
@@ -60,7 +60,8 @@ async function confirmSignature(sig) {
 }
 
 async function sendAndConfirm(tx, signers, label) {
-  const conn = getConnection();
+  // pinned: getLatestBlockhash + send + confirm harus di node yang SAMA
+  const conn = getPinnedConnection(process.env.RPC_URL);
   if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
   applyPriorityFee(tx);
   tx.feePayer = getWallet().publicKey;

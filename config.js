@@ -116,6 +116,9 @@ export const config = {
     // jadi kalau user nyalain LIVE lewat Telegram terus service restart,
     // balik lagi ke DRY RUN (env .env = true).
     dryRun: bool(u.dryRun, process.env.DRY_RUN === "true"),
+    // LIVE butuh penanda arm (live-guard.json). dryRun=false tanpa armLive()
+    // berarti state tidak konsisten → paksa balik ke DRY RUN saat boot.
+    requireArmForLive: bool(u.requireArmForLive, true),
   },
 };
 

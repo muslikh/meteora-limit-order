@@ -262,7 +262,11 @@ async function handleCallback(cb) {
     }
     if (action === "manage") {
       const r = await runManagementCycle();
-      const lines = (r.reports || []).map((x) => x.error ? `• #${x.id}: ${x.error}` : `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${x.closed ? ` → CLOSED (${x.closed})` : ""}`);
+      const lines = (r.reports || []).map((x) => {
+        if (x.error) return `• #${x.id}: ${x.error}`;
+        const fill = x.filledPct != null ? ` | filled ${x.filledPct}%` : "";
+        return `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${fill}${x.closed ? ` → CLOSED (${x.closed})` : ""}`;
+      });
       return sendMessage(`📉 Management: ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [[btn("🏠 Menu", "cfg:page:main")]]);
     }
     if (action === "toggleLive") {

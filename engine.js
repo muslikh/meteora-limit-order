@@ -92,13 +92,32 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
       amountBase,
       strategy: config.order.strategyType,
     });
-    return { ...res, mode: "lp" };
+    return { ...res, mode: "lp", depositAmount: Number(amountBase) };
   }
 
   const { pool, activeBin, binStep } = await loadPool(poolAddress);
-  const xSym = String(pool.tokenX.mint.symbol || "").toUpperCase();
-  const ySym = String(pool.tokenY.mint.symbol || "").toUpperCase();
-  const quoteIsY = ySym === quote || (xSym !== quote && false);
+  const X = pool.tokenX.mint, Y = pool.tokenY.mint;
+  const xAddr = String(X.address), yAddr = String(Y.address);
+  const xSym = String(X.symbol || "").toUpperCase();
+  const ySym = String(Y.symbol || "").toUpperCase();
+
+  // FIX: simbol mint di DLMM sering kosong ("undefined"), jadi perbandingan
+  // simbol saja bisa membalik sisi bid/ask dan mendeposit TOKEN YANG SALAH.
+  // Utamakan alamat mint; simbol cuma fallback.
+  const KNOWN = {
+    SOL: "So11111111111111111111111111111111111111112",
+    USDC: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    USDT: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+  };
+  const wantQuote = String(candidate?.quoteMint || KNOWN[quote] || "").trim();
+  let quoteIsY;
+  if (wantQuote && (wantQuote === xAddr || wantQuote === yAddr)) {
+    quoteIsY = wantQuote === yAddr;
+  } else if (xSym || ySym) {
+    quoteIsY = ySym === quote;
+  } else {
+    quoteIsY = [KNOWN.SOL, KNOWN.USDC, KNOWN.USDT].includes(yAddr);
+  }
 
   // Orientasi deposit:
   //  - quote di tokenY  → bid side (deposit Y), isi bin DI BAWAH harga (id negatif)
@@ -134,6 +153,9 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
     binsBelow: isAskSide ? 0 : nBins,
     binsAbove: isAskSide ? nBins : 0,
     binStep,
+    quoteMint: String(depositMint.address),
+    quoteDecimals: Number(depositMint.decimals),
+    depositAmount: Number(amountBase),  // dipakai hitung PnL settlement
   };
 }
 
@@ -151,7 +173,9 @@ export async function assertLiveGuards(candidate, amountBase) {
   const cap = Number(config.risk?.maxDeployTotal ?? 1);
   const open = activeOrders();
   const used = liveExposure(open);
-  if (open.length > 0 && used + Number(amountBase) > cap) {
+  // FIX: dulu `open.length > 0 &&` bikin order PERTAMA selalu lolos cap
+  // berapa pun besarnya. Cap harus berlaku mutlak.
+  if (used + Number(amountBase) > cap) {
     throw new Error(`exposure ${used.toFixed(3)}+${amountBase} > cap ${cap}`);
   }
 
@@ -282,6 +306,37 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
   return { txs };
 }
 
+/**
+ * PnL nyata satu limit order native, dihitung dari state ON-CHAIN
+ * (bukan cuma harga pool). Inilah angka yang dipakai TP/SL.
+ *
+ * returnedPct = (quote yang sudah didapat + sisa quote kalau dibatalkan)
+ *               / quote yang didepositkan - 1, dalam persen.
+ */
+export async function settlementOfNative(order) {
+  const poolAddress = order.pool;
+  const limitOrderAddress = order.limitOrder || order.position;
+  const list = await getLimitOrdersNative(poolAddress).catch(() => []);
+  const mine = list.find((x) => x.limitOrder === limitOrderAddress);
+  if (!mine) return null;
+
+  const isAsk = Boolean(order.side === "ask" || mine.isAskSide);
+  const filled = isAsk ? Number(mine.totalFilledAmountX || 0) : Number(mine.totalFilledAmountY || 0);
+  const swapped = isAsk ? Number(mine.totalSwappedAmountY || 0) : Number(mine.totalSwappedAmountX || 0);
+  const left = isAsk ? Number(mine.totalUnfilledAmountX || 0) : Number(mine.totalUnfilledAmountY || 0);
+  const fee = isAsk ? Number(mine.totalFeeAmountY || 0) : Number(mine.totalFeeAmountX || 0);
+  const deposited = Number(order.depositAmount ?? (filled + left) ?? 0);
+
+  if (!(deposited > 0)) return null;
+  const pct = ((swapped + left - deposited) / deposited) * 100;
+  return {
+    deposited, filled, swapped, left, fee,
+    returnedPct: Number(pct.toFixed(3)),
+    filledPct: Number(((filled / deposited) * 100).toFixed(2)),
+    limitOrderData: mine,
+  };
+}
+
 /** Monitor order aktif: hitung PnL kasar, cek TP/SL/trailing. */
 export async function runManagementCycle() {
   if (!config.schedule.autoTradingEnabled) return { skipped: true };
@@ -292,7 +347,15 @@ export async function runManagementCycle() {
       const { pool, price } = await loadPool(o.pool);
       const entry = Number(o.entryPrice || 0);
       if (!(entry > 0) || !(price > 0)) continue;
-      const pnlPct = ((price - entry) / entry) * 100;
+
+      // PnL: untuk limit order native pakai settlement on-chain (uang nyata);
+      // kalau tidak tersedia, jatuh ke pergerakan harga pool.
+      let pnlPct = ((price - entry) / entry) * 100;
+      let settlement = null;
+      if (o.mode === "native") {
+        settlement = await settlementOfNative(o).catch(() => null);
+        if (settlement) pnlPct = settlement.returnedPct;
+      }
 
       // update trailing high
       let highest = Math.max(Number(o.highestPnlPct || 0), pnlPct);
@@ -309,11 +372,15 @@ export async function runManagementCycle() {
         const res = o.mode === "native"
           ? await closeNativeOrder({ poolAddress: o.pool, limitOrderAddress: o.limitOrder || o.position, order: o })
           : await closePosition({ positionAddress: o.position, poolAddress: o.pool });
-        closeOrder(o.id, shouldClose, { txs: res.txs, pnlPct: Number(pnlPct.toFixed(2)) });
-        reports.push({ id: o.id, name: o.name, closed: shouldClose, pnlPct: Number(pnlPct.toFixed(2)), txs: res.txs });
+        const result = { txs: res.txs, pnlPct: Number(pnlPct.toFixed(2)), settlement };
+        closeOrder(o.id, shouldClose, result);
+        reports.push({ id: o.id, name: o.name, closed: shouldClose, pnlPct: Number(pnlPct.toFixed(2)), txs: res.txs, settlement });
         log("exit", `${o.name} closed by ${shouldClose} pnl ${pnlPct.toFixed(2)}%`);
       } else {
-        reports.push({ id: o.id, name: o.name, pnlPct: Number(pnlPct.toFixed(2)), highest: Number(highest.toFixed(2)) });
+        reports.push({
+          id: o.id, name: o.name, pnlPct: Number(pnlPct.toFixed(2)), highest: Number(highest.toFixed(2)),
+          native: o.mode === "native", filledPct: settlement?.filledPct ?? null,
+        });
       }
     } catch (e) {
       log("mgmt_error", `order #${o.id} ${o.name}: ${e.message}`);

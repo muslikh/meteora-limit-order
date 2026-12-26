@@ -10,9 +10,10 @@ import BN from "bn.js";
 import { log } from "../logger.js";
 import { config } from "../config.js";
 import { getConnection, getWallet, loadPool, invalidatePool, applyPriorityFee } from "./dlmm.js";
+import { getPinnedConnection } from "./rpc-rotator.js";
 
 async function sendAndConfirm(tx, signers, label) {
-  const conn = getConnection();
+  const conn = getPinnedConnection(process.env.RPC_URL);
   if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
   applyPriorityFee(tx);
   tx.feePayer = getWallet().publicKey;
@@ -22,7 +23,10 @@ async function sendAndConfirm(tx, signers, label) {
   const raw = tx.serialize();
   const sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 3 });
   log("tx", `${label || "tx"} sent ${sig}`);
-  const res = await conn.confirmTransaction({ signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight }, "confirmed");
+  const res = await conn.confirmTransaction(
+    { signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight },
+    "confirmed",
+  );
   if (res.value?.err) throw new Error(`tx gagal: ${JSON.stringify(res.value.err)}`);
   return sig;
 }
