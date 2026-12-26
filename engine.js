@@ -524,6 +524,69 @@ export async function setOrderTPSL(id, { takeProfitPct = null, stopLossPct = nul
 }
 
 /**
+ * Deteksi strategi bin dari DISTRIBUSI NYATA on-chain, bukan dari label/config.
+ * Dipakai untuk order yang dibuat sebelum fitur strategi ada (tidak punya
+ * jejak `strategy` di record). Menebak dari config saat ini menyesatkan.
+ *
+ *   spot    : semua bin deposit sama (rasio max/min < 1.05)
+ *   bid_ask : menurun dari bin terdekat harga ke terjauh
+ *   curve   : puncak di tengah, turun ke dua ujung
+ */
+export function detectStrategy(bins, { tolerance = 0.05 } = {}) {
+  const rows = (bins || []).filter((b) => Number(b.deposit) > 0);
+  if (rows.length < 3) return null;
+
+  const dep = rows.map((b) => Number(b.deposit));
+  const min = Math.min(...dep), max = Math.max(...dep);
+  if (!(max > 0)) return null;
+
+  // 1) rata?
+  if (max / min <= 1 + tolerance) return "spot";
+
+  // urutkan per binId (harga naik). Tanpa tahu harga aktif, bid_ask dikenali
+  // dari bentuk MONOTON: berat mengumpul di satu ujung, menurun ke ujung lain.
+  const sorted = [...rows].sort((a, b) => a.binId - b.binId);
+  const w = sorted.map((b) => Number(b.deposit));
+  const n = w.length;
+
+  const monotonic = (arr) => {
+    let inc = 0, dec = 0;
+    for (let i = 1; i < arr.length; i++) {
+      if (arr[i] >= arr[i - 1] * 0.98) inc++;
+      if (arr[i] <= arr[i - 1] * 1.02) dec++;
+    }
+    return { inc: inc / (arr.length - 1), dec: dec / (arr.length - 1) };
+  };
+
+  const { inc, dec } = monotonic(w);
+  const edgeRatio = Math.max(w[0], w[n - 1]) / Math.min(w[0], w[n - 1]);
+
+  // 2) berat di satu ujung = bid_ask
+  if ((dec >= 0.8 || inc >= 0.8) && edgeRatio > 1.15) return "bid_ask";
+
+  // 3) lonceng: puncak di TENGAH dan menurun ke DUA ujung (curve).
+  //    Syarat diperketat supaya data tak beraturan tidak salah dikira curve.
+  const peakIdx = w.indexOf(Math.max(...w));
+  const peak = w[peakIdx];
+  const centerLo = Math.floor(n * 0.3), centerHi = Math.ceil(n * 0.7);
+  const bothEdgesLow = w[0] < peak * 0.9 && w[n - 1] < peak * 0.9;
+
+  const sideDescends = (arr) => {
+    if (arr.length < 2) return true;
+    let ok = 0;
+    for (let i = 1; i < arr.length; i++) if (arr[i] <= arr[i - 1] * 1.05) ok++;
+    return ok / (arr.length - 1) >= 0.7;
+  };
+  const left = w.slice(0, peakIdx + 1).reverse(); // dari puncak ke kiri
+  const right = w.slice(peakIdx);                 // dari puncak ke kanan
+
+  if (peakIdx >= centerLo && peakIdx <= centerHi && bothEdgesLow
+      && sideDescends(left) && sideDescends(right)) return "curve";
+
+  return null;
+}
+
+/**
  * Snapshot lengkap satu order untuk tampilan Telegram: harga range, status fill,
  * PnL on-chain, jarak ke range, umur order.
  */
@@ -534,7 +597,7 @@ export async function orderSnapshot(order) {
     // Jangan pakai config saat ini — itu menyesatkan, karena isi bin on-chain
     // mengikuti setting SAAT DEPLOY. Tampilkan null agar UI menulis "?".
     side: order.side || null,
-    strategy: order.strategy || null,
+    strategy: order.strategy || null,   // diisi deteksi setelah data bin terbaca
     depositAmount: Number(order.depositAmount ?? order.amountBase ?? 0),
     quote: String(config.wallet.baseAsset || "SOL").toUpperCase(),
     createdAt: order.createdAt, pool: order.pool,
@@ -573,6 +636,7 @@ export async function orderSnapshot(order) {
           const binId = Number(b.binId);
           return {
             binId,
+            deposit: dep,           // jumlah yang dialokasikan ke bin ini
             filledPct: dep > 0 ? Math.round((filled / dep) * 100) : 0,
             empty: Boolean(b.empty) || unf <= 0,
             price: Number.isFinite(binId) ? priceOfBin(binId) : null,
@@ -583,6 +647,9 @@ export async function orderSnapshot(order) {
         .sort((a, b) => a.binId - b.binId);
 
       out.bins = bd;
+      // record lama tidak menyimpan strategi → simpulkan dari distribusi nyata
+      if (!out.strategy) out.strategy = detectStrategy(bd);
+      out.strategyDetected = !order.strategy && Boolean(out.strategy);
       out.binsFilled = bd.filter((b) => b.filledPct >= 100).length;
       out.binsPartial = bd.filter((b) => b.filledPct > 0 && b.filledPct < 100).length;
       // indeks bin terdekat dengan active bin (posisi harga sekarang di dalam bar)
