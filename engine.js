@@ -420,6 +420,110 @@ export async function settlementOfNative(order) {
 
 
 /**
+ * Tutup order secara MANUAL dari Telegram.
+ * @param {number} id            id order di state
+ * @param {object} opts
+ * @param {boolean} [opts.swap]  true = setelah tutup, jual sisa token base ke quote
+ * @param {string} [opts.reason]
+ * @returns {Promise<{closed:boolean, txs:string[], swap:object|null, pnlPct:number|null, error?:string}>}
+ */
+export async function closeOrderManual(id, { swap = false, reason = "manual" } = {}) {
+  const { getState } = await import("./state.js");
+  const all = Object.values(getState().orders || {});
+  const o = all.find((x) => Number(x.id) === Number(id));
+  if (!o) throw new Error(`order #${id} tidak ditemukan`);
+  if (o.closed) throw new Error(`order #${id} sudah ditutup`);
+
+  const settlement = o.mode === "native" ? await settlementOfNative(o).catch(() => null) : null;
+  const pnlPct = settlement ? settlement.returnedPct : null;
+
+  // 1) tutup posisi / limit order
+  const res = o.mode === "native"
+    ? await closeNativeOrder({ poolAddress: o.pool, limitOrderAddress: o.limitOrder || o.position, order: o })
+    : await closePosition({ positionAddress: o.position, poolAddress: o.pool });
+
+  // 2) opsional: swap sisa token base → quote
+  let swapRes = null;
+  let swapError = null;
+  if (swap) {
+    try {
+      swapRes = await swapBaseTokenToQuote(o);
+    } catch (e) {
+      swapError = e.message;
+      log("swap_error", `order #${o.id}: ${e.message}`);
+    }
+  }
+
+  const result = { txs: res.txs, pnlPct, settlement, swap: swapRes };
+  closeOrder(o.id, reason, result);
+  log("exit", `order #${o.id} ${o.name} ditutup manual${swapRes ? ` + swap ${swapRes.signature.slice(0, 12)}` : swapError ? ` (swap gagal: ${swapError})` : ""}`);
+  return { closed: true, txs: res.txs, swap: swapRes, swapError, pnlPct, settlement };
+}
+
+/** Jual seluruh saldo token base milik pool ke quote (SOL/USDC) via Jupiter. */
+async function swapBaseTokenToQuote(order) {
+  const { executeSwap, QUOTE_MINT } = await import("./tools/swap.js");
+  const { getConnection } = await import("./tools/dlmm.js");
+  const { pool } = await loadPool(order.pool);
+
+  const quoteSym = String(config.wallet.baseAsset || "SOL").toUpperCase();
+  const quoteAddr = String(order.quoteMint || QUOTE_MINT[quoteSym] || QUOTE_MINT.SOL);
+  const baseMint = String(order.baseMint || (String(pool.tokenX.mint.address) === quoteAddr ? pool.tokenY.mint.address : pool.tokenX.mint.address));
+  if (baseMint === quoteAddr) throw new Error("token base sama dengan quote — tidak perlu swap");
+
+  const conn = getConnection();
+  const wallet = getWallet();
+  const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
+  const { PublicKey } = await import("@solana/web3.js");
+
+  const ata = getAssociatedTokenAddressSync(new PublicKey(baseMint), wallet.publicKey);
+
+  // Saldo baru muncul SETELAH tx close terkonfirmasi. RPC bisa masih mengembalikan
+  // state lama, jadi baca ulang beberapa kali sebelum menyimpulkan "saldo 0".
+  let raw = "0";
+  for (let i = 0; i < 5; i++) {
+    const bal = await conn.getTokenAccountBalance(ata).catch(() => null);
+    raw = bal?.value?.amount || "0";
+    if (Number(raw) > 0) break;
+    if (i < 4) await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (!(Number(raw) > 0)) {
+    throw new Error("saldo token base 0 setelah close — tidak ada yang bisa di-swap (mungkin order belum terisi sama sekali)");
+  }
+
+  log("swap", `order #${order.id}: jual ${raw} raw token base ${baseMint.slice(0, 8)} → ${quoteSym}`);
+  return executeSwap({ inputMint: baseMint, outputMint: quoteAddr, amountRaw: raw });
+}
+
+/**
+ * Ubah TP/SL satu order (persen). Nilai disimpan per order sehingga tidak
+ * mengubah setting global maupun order lain.
+ */
+export async function setOrderTPSL(id, { takeProfitPct = null, stopLossPct = null } = {}) {
+  const { getState } = await import("./state.js");
+  const o = Object.values(getState().orders || {}).find((x) => Number(x.id) === Number(id));
+  if (!o) throw new Error(`order #${id} tidak ditemukan`);
+
+  const patch = {};
+  if (takeProfitPct != null) {
+    const v = Number(takeProfitPct);
+    if (!Number.isFinite(v) || v <= 0) throw new Error("TP harus angka > 0");
+    patch.takeProfitPct = v;
+  }
+  if (stopLossPct != null) {
+    const v = Number(stopLossPct);
+    if (!Number.isFinite(v)) throw new Error("SL harus angka");
+    if (v >= 0) throw new Error("SL harus negatif (mis. -5)");
+    patch.stopLossPct = v;
+  }
+  if (!Object.keys(patch).length) throw new Error("tidak ada nilai TP/SL yang diubah");
+
+  await updateOrder(o.id, patch);
+  log("exit", `order #${o.id} TP/SL → ${patch.takeProfitPct ?? o.takeProfitPct}% / ${patch.stopLossPct ?? o.stopLossPct}%`);
+  return { id: o.id, takeProfitPct: patch.takeProfitPct ?? o.takeProfitPct, stopLossPct: patch.stopLossPct ?? o.stopLossPct };
+}
+
+/**
  * Snapshot lengkap satu order untuk tampilan Telegram: harga range, status fill,
  * PnL on-chain, jarak ke range, umur order.
  */
@@ -436,6 +540,8 @@ export async function orderSnapshot(order) {
     binStep: null, activeBinId: null, priceNow: null,
     rangeLow: null, rangeHigh: null, distancePct: null,
     filledPct: null, pnlPct: null, binsPlaced: order.binIds?.length ?? null,
+    takeProfitPct: order.takeProfitPct != null ? Number(order.takeProfitPct) : Number(config.exit.takeProfitPct),
+    stopLossPct: order.stopLossPct != null ? Number(order.stopLossPct) : Number(config.exit.stopLossPct),
     binsBelow: order.binsBelow, binsAbove: order.binsAbove, error: null,
   };
 
@@ -500,9 +606,13 @@ export async function runManagementCycle() {
       let highest = Math.max(Number(o.highestPnlPct || 0), pnlPct);
       if (highest !== o.highestPnlPct) await updateOrder(o.id, { highestPnlPct: highest });
 
+      // TP/SL per order (bisa diubah dari menu Manage), fallback ke config global
+      const tp = o.takeProfitPct != null ? Number(o.takeProfitPct) : Number(config.exit.takeProfitPct);
+      const sl = o.stopLossPct != null ? Number(o.stopLossPct) : Number(config.exit.stopLossPct);
+
       let shouldClose = null;
-      if (pnlPct >= config.exit.takeProfitPct) shouldClose = "takeProfit";
-      else if (pnlPct <= config.exit.stopLossPct) shouldClose = "stopLoss";
+      if (pnlPct >= tp) shouldClose = "takeProfit";
+      else if (pnlPct <= sl) shouldClose = "stopLoss";
       else if (config.exit.trailingEnabled && highest >= config.exit.trailingTriggerPct && (highest - pnlPct) >= config.exit.trailingDropPct) {
         shouldClose = "trailing";
       }

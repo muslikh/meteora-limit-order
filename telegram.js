@@ -2,7 +2,7 @@
 import fs from "fs";
 import { config, MIN_MCAP_FLOOR } from "./config.js";
 import { log } from "./logger.js";
-import { getOverview, runScreeningCycle, runManagementCycle, deployForPool, orderSnapshot, binWeights } from "./engine.js";
+import { getOverview, runScreeningCycle, runManagementCycle, deployForPool, orderSnapshot, binWeights, closeOrderManual, setOrderTPSL } from "./engine.js";
 import { preflight, armLive, disarmLive, halt, getGuard, liveExposure } from "./tools/liveguard.js";
 import { activeOrders, closedOrders } from "./state.js";
 import { closePosition } from "./tools/dlmm.js";
@@ -162,7 +162,8 @@ function renderMenu(page = "main") {
     rows.push([btn("💰 Order", "cfg:page:order"), btn("🎚️ Exit (TP/SL)", "cfg:page:exit")]);
     rows.push([btn("⏱️ Schedule", "cfg:page:schedule")]);
     rows.push([btn("🔎 Screen sekarang", "act:screen"), btn("📂 Orders", "act:orders")]);
-    rows.push([btn("🛡️ Status", "act:status"), btn("📉 Manage (cek TP/SL)", "act:manage")]);
+    rows.push([btn("🛡️ Status", "act:status"), btn("🛠️ Manage posisi", "act:manageList")]);
+    rows.push([btn("📉 Cek TP/SL", "act:manage"), btn("📂 Orders", "act:orders")]);
     rows.push([btn(config.ui.dryRun ? "🔴 LIVE: NYALA (aktifkan)" : "🟢 LIVE: ON (matikan)", "act:toggleLive")]);
   } else if (page === "screening") {
     rows.push([inputBtn("minMcap", "Min MCap $ (≥1M)"), inputBtn("maxMcap", "Max MCap $")]);
@@ -248,7 +249,74 @@ function fmtAge(iso) {
 }
 
 
-export async function ordersText() {
+/** Builder teks+tombol menu Manage satu posisi (dipisah agar bisa diuji). */
+export async function manageOrderText(id) {
+  const { getState } = await import("./state.js");
+  const o = Object.values(getState().orders || {}).find((x) => Number(x.id) === Number(id));
+  if (!o) {
+    return {
+      text: `⚠️ Order #${id} tidak ditemukan (mungkin sudah ditutup).`,
+      keyboard: [[btn("📂 Orders", "act:orders"), btn("🏠 Menu", "cfg:page:main")]],
+    };
+  }
+  const s = await orderSnapshot(o).catch((e) => ({ id: o.id, name: o.name, error: e.message }));
+  const q = String(config.wallet.baseAsset || "SOL").toUpperCase();
+  const tp = s.takeProfitPct ?? config.exit.takeProfitPct;
+  const sl = s.stopLossPct ?? config.exit.stopLossPct;
+  const side = s.mode === "native" ? (s.side === "ask" ? "ASK" : "BID") : "LP";
+
+  const body = [
+    `🛠️ <b>Manage #${s.id} ${s.name}</b>`,
+    ``,
+    `${side} · ${STRAT_LABEL[s.strategy] || s.strategy} · modal ${s.depositAmount} ${q}`,
+    `PnL: ${(s.pnlPct ?? 0) >= 0 ? "🟢" : "🔴"} ${s.pnlPct ?? 0}% (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)`,
+    s.filledPct != null ? `Terisi: ${s.filledPct}%` : null,
+    `Range: ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)} · harga ${fmtNum(s.priceNow)}`,
+    `TP: <b>+${tp}%</b> · SL: <b>${sl}%</b>`,
+    ``,
+    `<i>Close = batalkan limit order. Close+Swap = tutup lalu jual sisa token ke ${q}.</i>`,
+  ].filter(Boolean).join("\n");
+
+  return {
+    text: body,
+    keyboard: [
+      [btn("🔴 Close", `act:closeAsk:${s.id}`), btn("🔄 Close + Swap", `act:closeSwapAsk:${s.id}`)],
+      [btn(`Ubah TP (${tp}%)`, `act:tpAsk:${s.id}`), btn(`Ubah SL (${sl}%)`, `act:slAsk:${s.id}`)],
+      [btn("📉 Cek TP/SL", "act:manage"), btn("⬅️ Orders", "act:orders")],
+      [btn("🏠 Menu", "cfg:page:main")],
+    ],
+  };
+}
+
+/** Kirim menu Manage satu posisi. */
+async function manageOrderView(id, chatId, msgId) {
+  const m = await manageOrderText(id);
+  return editOrSend(chatId, msgId, m.text, m.keyboard);
+}
+
+/** Builder daftar posisi untuk menu Manage. */
+export async function manageListText() {
+  const open = activeOrders();
+  if (!open.length) {
+    return {
+      text: `🛠️ <b>Manage</b>\n\n<i>Tidak ada posisi aktif.</i>`,
+      keyboard: [[btn("🔎 Screen", "act:screen"), btn("🏠 Menu", "cfg:page:main")]],
+    };
+  }
+  const rows = open.map((o) => [btn(`🛠️ #${o.id} ${o.name} (${o.mode === "native" ? (o.side || "native").toUpperCase() : "LP"})`, `act:manageOne:${o.id}`)]);
+  return {
+    text: `🛠️ <b>Manage posisi</b> — ${open.length} aktif\n\nPilih posisi:`,
+    keyboard: [...rows, [btn("⬅️ Orders", "act:orders"), btn("🏠 Menu", "cfg:page:main")]],
+  };
+}
+
+/** Kirim daftar posisi menu Manage. */
+async function manageListView(chatId, msgId) {
+  const m = await manageListText();
+  return editOrSend(chatId, msgId, m.text, m.keyboard);
+}
+
+async function ordersText() {
   const ov = getOverview();
   const q = String(config.wallet.baseAsset || "SOL").toUpperCase();
   const head = `📂 <b>Posisi</b> — ${ov.open}/${ov.max} slot` +
@@ -288,7 +356,7 @@ export async function ordersText() {
     (closed.length ? `\n\n<b>Terakhir ditutup</b>\n${closed.join("\n")}` : "");
 }
 
-let pendingInput = null;
+let pendingInput = null; // { name } untuk config, atau { orderId, field } untuk TP/SL posisi
 
 async function handleCallback(cb) {
   const data = cb.data || "";
@@ -328,8 +396,8 @@ async function handleCallback(cb) {
     if (action === "orders") {
       const text = await ordersText().catch((e) => `⚠️ gagal baca posisi: ${e.message}`);
       return editOrSend(chatId, msgId, text, [
-        [btn("🔄 Refresh", "act:orders"), btn("📉 Manage", "act:manage")],
-        [btn("🏠 Menu", "cfg:page:main")],
+        [btn("🔄 Refresh", "act:orders"), btn("🛠️ Manage posisi", "act:manageList")],
+        [btn("📉 Cek TP/SL", "act:manage"), btn("🏠 Menu", "cfg:page:main")],
       ]);
     }
     if (action === "status") {
@@ -350,18 +418,6 @@ async function handleCallback(cb) {
         `Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"} | Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"}`,
       ];
       return editOrSend(chatId, msgId, `🛡️ <b>Status</b>\n\n${lines.join("\n")}`, [[btn("🔄 Refresh", "act:status"), btn("🔍 Preflight", "act:preflight")], [btn("📂 Orders", "act:orders")], [btn("🏠 Menu", "cfg:page:main")]]);
-    }
-    if (action === "manage") {
-      const r = await runManagementCycle();
-      const lines = (r.reports || []).map((x) => {
-        if (x.error) return `• #${x.id}: ${x.error}`;
-        const fill = x.filledPct != null ? ` | filled ${x.filledPct}%` : "";
-        return `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${fill}${x.closed ? ` → CLOSED (${x.closed})` : ""}`;
-      });
-      return editOrSend(chatId, msgId, `📉 <b>Management</b> — ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [
-        [btn("🔄 Manage lagi", "act:manage"), btn("📂 Orders", "act:orders")],
-        [btn("🏠 Menu", "cfg:page:main")],
-      ]);
     }
     if (action === "toggleLive") {
       if (!config.ui.dryRun) {
@@ -434,6 +490,74 @@ async function handleCallback(cb) {
           [btn("⬅️ Order", "cfg:page:order"), btn("🏠 Menu", "cfg:page:main")],
         ]);
     }
+    if (action === "manageList") {
+      return manageListView(chatId, msgId);
+    }
+    if (action === "manageOne") {
+      return manageOrderView(parts[2], chatId, msgId);
+    }
+    if (action === "closeAsk" || action === "closeSwapAsk") {
+      const id = parts[2];
+      const withSwap = action === "closeSwapAsk";
+      return editOrSend(chatId, msgId,
+        (withSwap
+          ? `⚠️ <b>Close + Swap #${id}?</b>\n\nLimit order dibatalkan, lalu SISA TOKEN dijual ke ${config.wallet.baseAsset} via Jupiter.`
+          : `⚠️ <b>Close #${id}?</b>\n\nLimit order dibatalkan, dana quote kembali ke wallet (token base TIDAK dijual).`) +
+        `\n\nTidak bisa dibatalkan setelah dijalankan.`,
+        [
+          [btn(withSwap ? "✅ Ya, Close + Swap" : "✅ Ya, Close", `act:${withSwap ? "closeSwapDo" : "closeDo"}:${id}`)],
+          [btn("❌ Batal", `act:manageOne:${id}`)],
+        ]);
+    }
+    if (action === "closeDo" || action === "closeSwapDo") {
+      const id = parts[2];
+      const withSwap = action === "closeSwapDo";
+      await editOrSend(chatId, msgId, `⏳ Menutup #${id}${withSwap ? " + swap" : ""}…`);
+      let r;
+      try {
+        r = await closeOrderManual(Number(id), { swap: withSwap, reason: withSwap ? "manual-close-swap" : "manual-close" });
+      } catch (e) {
+        return editOrSend(chatId, msgId, `⛔ Gagal menutup #${id}: ${e.message}`, [
+          [btn("🔄 Coba lagi", `act:manageOne:${id}`), btn("📂 Orders", "act:orders")],
+          [btn("🏠 Menu", "cfg:page:main")],
+        ]);
+      }
+      const lines = [
+        `✅ <b>Posisi #${id} ditutup</b>`,
+        ``,
+        `PnL: ${r.pnlPct ?? "-"}%`,
+        `Tx close: <code>${(r.txs?.[0] || "-").slice(0, 20)}…</code>`,
+      ];
+      if (withSwap) {
+        if (r.swap) lines.push(`Swap: ${r.swap.inAmount} → ${r.swap.outAmount} via ${r.swap.route || "-"}\n<code>${r.swap.signature.slice(0, 20)}…</code>`);
+        else lines.push(`⚠️ Swap gagal: ${r.swapError || "tidak ada saldo token"}`);
+      }
+      return editOrSend(chatId, msgId, lines.join("\n"), [
+        [btn("📂 Orders", "act:orders"), btn("🏠 Menu", "cfg:page:main")],
+      ]);
+    }
+    if (action === "tpAsk" || action === "slAsk") {
+      const id = parts[2];
+      const isTp = action === "tpAsk";
+      pendingInput = { orderId: Number(id), field: isTp ? "takeProfitPct" : "stopLossPct" };
+      return editOrSend(chatId, msgId,
+        `Ketik nilai <b>${isTp ? "TP" : "SL"}</b> untuk posisi #${id}.\n\n` +
+        (isTp ? "Contoh: <code>15</code> artinya tutup otomatis saat PnL +15%." : "Contoh: <code>-8</code> artinya tutup otomatis saat PnL -8% (harus negatif).") +
+        `\n\nKetik /cancel untuk membatalkan.`,
+        [[btn("❌ Batal", `act:manageOne:${id}`)]]);
+    }
+    if (action === "manage") {
+      const r = await runManagementCycle();
+      const lines = (r.reports || []).map((x) => {
+        if (x.error) return `• #${x.id}: ${x.error}`;
+        const fill = x.filledPct != null ? ` | filled ${x.filledPct}%` : "";
+        return `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${fill}${x.closed ? ` → CLOSED (${x.closed})` : ""}`;
+      });
+      return editOrSend(chatId, msgId, `📉 <b>Management</b> — ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [
+        [btn("🔄 Manage lagi", "act:manage"), btn("🛠️ Manage posisi", "act:manageList")],
+        [btn("📂 Orders", "act:orders"), btn("🏠 Menu", "cfg:page:main")],
+      ]);
+    }
     if (action === "toggleAutoDeploy") {
       config.schedule.autoDeploy = !config.schedule.autoDeploy;
       persist();
@@ -494,6 +618,23 @@ async function handleMessage(msg) {
   if (ALLOWED().length && !ALLOWED().includes(String(msg.from?.id))) return;
 
   if (pendingInput && !text.startsWith("/")) {
+    // konteks TP/SL posisi (bukan config global)
+    if (pendingInput.orderId != null) {
+      const { orderId, field } = pendingInput;
+      pendingInput = null;
+      const v = Number(text);
+      if (!Number.isFinite(v)) return sendMessage(`Nilai "${text}" tidak valid — harus angka.`, [[btn("🛠️ Manage posisi", "act:manageList")]]);
+      try {
+        const r = await setOrderTPSL(orderId, field === "takeProfitPct" ? { takeProfitPct: v } : { stopLossPct: v });
+        return sendMessage(
+          `✅ Posisi #${orderId} diupdate\nTP: <b>+${r.takeProfitPct}%</b> · SL: <b>${r.stopLossPct}%</b>`,
+          [[btn("🛠️ Manage posisi ini", `act:manageOne:${orderId}`)], [btn("📂 Orders", "act:orders"), btn("🏠 Menu", "cfg:page:main")]],
+        );
+      } catch (e) {
+        return sendMessage(`⛔ ${e.message}`, [[btn("🔄 Ulangi", `act:manageOne:${orderId}`)]]);
+      }
+    }
+
     const name = pendingInput.name;
     pendingInput = null;
     let v = text.toLowerCase() === "off" ? null : Number(text);
@@ -507,6 +648,10 @@ async function handleMessage(msg) {
     return sendMessage(`✅ ${name} = ${fmt(applied)}${note}`, [[btn("⬅️ Menu", "cfg:page:main")]]);
   }
 
+  if (text === "/cancel") {
+    pendingInput = null;
+    return sendMessage("Dibatalkan.", [[btn("🏠 Menu", "cfg:page:main")]]);
+  }
   if (text === "/start" || text === "/menu") {
     const m = renderMenu("main");
     return sendMessage(m.text, m.keyboard);
