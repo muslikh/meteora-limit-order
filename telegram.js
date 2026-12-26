@@ -2,7 +2,7 @@
 import fs from "fs";
 import { config, MIN_MCAP_FLOOR } from "./config.js";
 import { log } from "./logger.js";
-import { getOverview, runScreeningCycle, runManagementCycle, deployForPool } from "./engine.js";
+import { getOverview, runScreeningCycle, runManagementCycle, deployForPool, orderSnapshot, binWeights } from "./engine.js";
 import { preflight, armLive, disarmLive, halt, getGuard, liveExposure } from "./tools/liveguard.js";
 import { activeOrders, closedOrders } from "./state.js";
 import { closePosition } from "./tools/dlmm.js";
@@ -30,6 +30,26 @@ async function tg(method, payload) {
   return data.result;
 }
 
+/**
+ * Kirim ATAU edit pesan yang sama. Refresh tidak boleh menumpuk pesan baru —
+ * kalau msgId ada, edit pesan itu (sama seperti menu config).
+ */
+export async function editOrSend(chatId, msgId, text, keyboard = null) {
+  const markup = keyboard ? { inline_keyboard: keyboard } : undefined;
+  if (chatId && msgId) {
+    try {
+      await tg("editMessageText", { chat_id: chatId, message_id: msgId, text, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: markup });
+      return true;
+    } catch (e) {
+      // pesan lama tidak bisa diedit (mis. terlalu tua / isi sama) → kirim baru
+      if (!/message is not modified/i.test(String(e.message))) {
+        try { return await sendMessage(text, keyboard); } catch {}
+      } else return true;
+    }
+  }
+  return sendMessage(text, keyboard);
+}
+
 export async function sendMessage(text, keyboard = null) {
   const chatId = CHAT();
   if (!chatId) return null;
@@ -39,6 +59,7 @@ export async function sendMessage(text, keyboard = null) {
 }
 
 function btn(label, data) { return { text: label, callback_data: data }; }
+const STRAT_LABEL = { bid_ask: "Bid-Ask", spot: "Spot", curve: "Curve" };
 function toggle(key, label) { return btn(`${label}: ${config[key.section][key.field] ? "on" : "off"}`, `cfg:toggle:${key.name}`); }
 
 // ── peta key → lokasi di config ─────────────────────────────────────────────
@@ -171,7 +192,9 @@ function renderMenu(page = "main") {
     rows.push([
       btn(`${config.order.strategyType === "bid_ask" ? "✅ " : ""}Bid-Ask`, "cfg:set:orderStrategy:bid_ask"),
       btn(`${config.order.strategyType === "spot" ? "✅ " : ""}Spot`, "cfg:set:orderStrategy:spot"),
+      btn(`${config.order.strategyType === "curve" ? "✅ " : ""}Curve`, "cfg:set:orderStrategy:curve"),
     ]);
+    rows.push([btn(`📊 Lihat distribusi bin (${config.order.strategyType})`, "act:strategy")]);
     rows.push([
       btn(`${config.order.mode === "native" ? "✅ " : ""}Native LO`, "cfg:set:orderMode:native"),
       btn(`${config.order.mode === "lp" ? "✅ " : ""}LP emulasi`, "cfg:set:orderMode:lp"),
@@ -199,20 +222,70 @@ function renderMenu(page = "main") {
     `bin ${config.order.minBins}–${config.order.maxBins}\n` +
     `MCap $${config.screening.minMcap}–${config.screening.maxMcap ?? "∞"} | TVL $${config.screening.minTvl} | vol $${config.screening.minVolume}\n` +
     `Order ${config.order.amountSol} SOL × ${config.order.maxOrders} | TP ${config.exit.takeProfitPct}% / SL ${config.exit.stopLossPct}%\n` +
-    `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"}\nMode: ${config.order.mode} | <b>${config.ui.dryRun ? "🔴 DRY RUN" : "🟢 LIVE"}</b>`;
+    `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"}\n` +
+    `Mode ${config.order.mode}/${STRAT_LABEL[config.order.strategyType] || config.order.strategyType} | <b>${config.ui.dryRun ? "🔴 DRY RUN" : "🟢 LIVE"}</b>`;
   return { text: header, keyboard: rows };
 }
 
-function ordersText() {
+function fmtNum(v, d = 6) {
+  if (v == null || !Number.isFinite(Number(v))) return "-";
+  const n = Number(v);
+  if (n === 0) return "0";
+  if (Math.abs(n) >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (Math.abs(n) >= 1) return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  return n.toPrecision(4);
+}
+
+function fmtAge(iso) {
+  if (!iso) return "-";
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "-";
+  const m = Math.floor(ms / 60000);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+
+export async function ordersText() {
   const ov = getOverview();
-  if (!ov.orders.length) return `📂 Tidak ada order aktif (max ${ov.max}).`;
-  const lines = ov.orders.map((o, i) =>
-    `${i + 1}. ${o.name} (#${o.id}) — ${o.mode === "native" ? `native ${o.side || ""}` : "lp"} pool ${o.pool}\n` +
-    `   bins ${o.binsBelow}↓/${o.binsAbove}↑ | ST ${o.supertrend} | entry ${o.entryPrice} | high ${o.highestPnlPct}%`
-  );
-  const closed = ov.recentClosed.map((c) => `• ${c.name} (#${c.id}) ${c.reason}${c.pnl != null ? ` ${c.pnl}%` : ""}`);
-  return `📂 Order aktif: ${ov.open}/${ov.max}\n\n${lines.join("\n")}` +
-    (closed.length ? `\n\nTerakhir ditutup:\n${closed.join("\n")}` : "");
+  const q = String(config.wallet.baseAsset || "SOL").toUpperCase();
+  const head = `📂 <b>Posisi</b> — ${ov.open}/${ov.max} slot` +
+    (ov.open >= ov.max ? " (penuh)" : "");
+
+  if (!ov.orders.length) {
+    const closed = ov.recentClosed.map((c) => `  • ${c.name} #${c.id} ${c.reason}${c.pnl != null ? ` ${c.pnl}%` : ""}`);
+    return head + `\n\n<i>Belum ada order aktif.</i>\n` +
+      `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Mode ${config.order.mode}/${config.order.strategyType}\n` +
+      (closed.length ? `\n<b>Terakhir ditutup</b>\n${closed.join("\n")}` : "");
+  }
+
+  const snaps = [];
+  for (const o of activeOrders()) snaps.push(await orderSnapshot(o).catch((e) => ({ id: o.id, name: o.name, error: e.message })));
+
+  const blocks = snaps.map((s) => {
+    if (s.error) return `⚠️ <b>#${s.id} ${s.name}</b> — error: ${s.error}`;
+    const side = s.mode === "native" ? (s.side === "ask" ? "ASK" : "BID") : "LP";
+    const pnlEmoji = (s.pnlPct ?? 0) >= 0 ? "🟢" : "🔴";
+    const fillBar = s.filledPct == null ? "" :
+      `\n  isi      : ${s.filledPct}% (${(s.depositAmount * s.filledPct / 100).toFixed(4)}/${s.depositAmount} ${s.quote})`;
+    return [
+      `#${s.id} <b>${s.name}</b>  ·  ${side} · ${STRAT_LABEL[s.strategy] || s.strategy}`,
+      `  modal    : ${s.depositAmount} ${s.quote}`,
+      `  PnL      : ${pnlEmoji} ${s.pnlPct ?? 0}%  (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)` + fillBar,
+      `  range    : ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)}  (${s.binsPlaced || 0} bin)`,
+      `  harga    : ${fmtNum(s.priceNow)}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
+      `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  active bin ${s.activeBinId ?? "-"}`,
+      `  TP/SL    : +${config.exit.takeProfitPct}% / ${config.exit.stopLossPct}%` +
+        (config.exit.trailingEnabled ? ` · trail ${config.exit.trailingTriggerPct}/${config.exit.trailingDropPct}%` : ""),
+      `  umur     : ${fmtAge(s.createdAt)}  ·  ${s.limitOrder ? "<code>" + String(s.limitOrder).slice(0, 8) + "…</code>" : "-"}`,
+    ].join("\n");
+  });
+
+  const closed = ov.recentClosed.slice(0, 3).map((c) => `  • ${c.name} #${c.id} ${c.reason}${c.pnl != null ? ` ${c.pnl}%` : ""}`);
+  return head + "\n\n" + blocks.join("\n\n") +
+    (closed.length ? `\n\n<b>Terakhir ditutup</b>\n${closed.join("\n")}` : "");
 }
 
 let pendingInput = null;
@@ -232,14 +305,32 @@ async function handleCallback(cb) {
   if (kind === "act") {
     await answer(action);
     if (action === "screen") {
-      await sendMessage("🔎 Mencari kandidat…");
-      const r = await runScreeningCycle();
-      const lines = (r.results || []).slice(0, 8).map((x) => `• ${x.name}: ${x.deployed ? "deployed" : x.ok ? "siap" : x.reason}`);
-      await sendMessage(`Screening selesai (${r.candidates ?? 0} kandidat dari ${r.total ?? 0})\n\n${lines.join("\n") || "(kosong)"}`, [[btn("🔄 Screen lagi", "act:screen")], [btn("🏠 Menu", "cfg:page:main")]]);
-      return;
+      await editOrSend(chatId, msgId, "🔎 Mencari kandidat…");
+      let r = {};
+      try { r = await runScreeningCycle(); } catch (e) { r = { error: e.message }; }
+      if (r.error) return editOrSend(chatId, msgId, `⚠️ screening gagal: ${r.error}`, [[btn("🔄 Coba lagi", "act:screen")], [btn("🏠 Menu", "cfg:page:main")]]);
+      const results = r.results || [];
+      const dep = results.filter((x) => x.deployed);
+      const ok = results.filter((x) => x.ok && !x.deployed);
+      const bad = results.filter((x) => !x.ok);
+      const lines = [
+        ...dep.map((x) => `✅ <b>${x.name}</b> — deployed ${(x.tx || "").slice(0, 8)}…`),
+        ...ok.slice(0, 6).map((x) => `⏸ ${x.name} — siap${config.schedule.autoDeploy ? " (slot penuh)" : " (auto off)"}`),
+        ...bad.slice(0, 6).map((x) => `✖ ${x.name} — ${x.reason}`),
+      ];
+      const head = `🔎 <b>Screening</b> — ${r.candidates ?? 0} kandidat / ${r.total ?? 0} pool` +
+        (r.skipped ? `\n<i>skipped: ${r.reason}</i>` : "");
+      return editOrSend(chatId, msgId, `${head}\n\n${lines.join("\n") || "(kosong)"}`, [
+        [btn("🔄 Screen lagi", "act:screen"), btn("📂 Orders", "act:orders")],
+        [btn("🏠 Menu", "cfg:page:main")],
+      ]);
     }
     if (action === "orders") {
-      return sendMessage(ordersText(), [[btn("🔄", "act:orders")], [btn("🏠 Menu", "cfg:page:main")]]);
+      const text = await ordersText().catch((e) => `⚠️ gagal baca posisi: ${e.message}`);
+      return editOrSend(chatId, msgId, text, [
+        [btn("🔄 Refresh", "act:orders"), btn("📉 Manage", "act:manage")],
+        [btn("🏠 Menu", "cfg:page:main")],
+      ]);
     }
     if (action === "status") {
       const liveWallet = (await import("./tools/dlmm.js")).getWallet().publicKey.toBase58();
@@ -258,7 +349,7 @@ async function handleCallback(cb) {
         `Cooldown: ${cdLeft > 0 ? `${cdLeft}s lagi` : "siap"}`,
         `Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"} | Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"}`,
       ];
-      return sendMessage(`🛡️ Status\n\n${lines.join("\n")}`, [[btn("🔍 Preflight", "act:preflight"), btn("📂 Orders", "act:orders")], [btn("🏠 Menu", "cfg:page:main")]]);
+      return editOrSend(chatId, msgId, `🛡️ <b>Status</b>\n\n${lines.join("\n")}`, [[btn("🔄 Refresh", "act:status"), btn("🔍 Preflight", "act:preflight")], [btn("📂 Orders", "act:orders")], [btn("🏠 Menu", "cfg:page:main")]]);
     }
     if (action === "manage") {
       const r = await runManagementCycle();
@@ -267,7 +358,10 @@ async function handleCallback(cb) {
         const fill = x.filledPct != null ? ` | filled ${x.filledPct}%` : "";
         return `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${fill}${x.closed ? ` → CLOSED (${x.closed})` : ""}`;
       });
-      return sendMessage(`📉 Management: ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [[btn("🏠 Menu", "cfg:page:main")]]);
+      return editOrSend(chatId, msgId, `📉 <b>Management</b> — ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [
+        [btn("🔄 Manage lagi", "act:manage"), btn("📂 Orders", "act:orders")],
+        [btn("🏠 Menu", "cfg:page:main")],
+      ]);
     }
     if (action === "toggleLive") {
       if (!config.ui.dryRun) {
@@ -320,6 +414,26 @@ async function handleCallback(cb) {
       log("guard", "HALT dari Telegram — semua tx diblokir");
       return sendMessage("⛔ <b>HALT</b> — bot berhenti kirim tx (DRY RUN). Order terbuka TIDAK ditutup otomatis.", [[btn("🏠 Menu", "cfg:page:main")]]);
     }
+    if (action === "strategy") {
+      const n = Math.max(1, Math.min(20, Number(config.order.maxBins || 10)));
+      const rowsW = binWeights(config.order.strategyType, n);
+      const bar = (w) => "█".repeat(Math.max(1, Math.round(w * 60 / Math.max(...rowsW))));
+      const table = rowsW.map((w, i) => `${String(i + 1).padStart(2)}: ${bar(w)} ${(w * 100).toFixed(1)}%`).join("\n");
+      const desc = {
+        bid_ask: "Berat di bin TERDEKAT harga — cepat terisi kalau harga langsung turun, sisa cadangan makin ke bawah.",
+        spot: "Rata di semua bin — konsisten, tidak ada bin yang dominan.",
+        curve: "Lonceng, puncak di tengah range — isi merata saat harga turun bertahap.",
+      }[config.order.strategyType] || "";
+      return editOrSend(chatId, msgId,
+        `📊 <b>Distribusi bin</b> — ${STRAT_LABEL[config.order.strategyType] || config.order.strategyType}\n\n` +
+        `<i>${desc}</i>\n\n<code>${table}</code>\n\n` +
+        `Order ${config.order.amountSol} SOL dibagi ${n} bin (mode ${config.order.mode}).\n` +
+        `Bin 1 = paling dekat harga sekarang.`,
+        [
+          [btn("Bid-Ask", "cfg:set:orderStrategy:bid_ask"), btn("Spot", "cfg:set:orderStrategy:spot"), btn("Curve", "cfg:set:orderStrategy:curve")],
+          [btn("⬅️ Order", "cfg:page:order"), btn("🏠 Menu", "cfg:page:main")],
+        ]);
+    }
     if (action === "toggleAutoDeploy") {
       config.schedule.autoDeploy = !config.schedule.autoDeploy;
       persist();
@@ -368,7 +482,7 @@ async function handleCallback(cb) {
 function pageFor(name) {
   if (name.startsWith("supertrend")) return "indicators";
   if (["minMcap", "maxMcap", "minTvl", "maxTvl", "minVolume", "minHolders", "minTokenAgeHours", "maxTokenAgeHours", "enrichLimit"].includes(name)) return "screening";
-  if (["orderAmountSol", "minBins", "maxBins", "maxOrders", "orderCooldownMinutes", "orderStrategy", "autoDeploy"].includes(name)) return "order";
+  if (["orderAmountSol", "minBins", "maxBins", "maxOrders", "orderCooldownMinutes", "orderStrategy", "orderMode", "autoDeploy", "orderSlippagePct"].includes(name)) return "order";
   if (["takeProfitPct", "stopLossPct", "trailingEnabled", "trailingTriggerPct", "trailingDropPct", "autoSwap", "autoClaim"].includes(name)) return "exit";
   return "schedule";
 }

@@ -12,6 +12,7 @@ const _require = createRequire(import.meta.url);
 const DLMMPkg = _require("@meteora-ag/dlmm");
 const StrategyType = DLMMPkg.StrategyType;
 const getPriceOfBinByBinId = DLMMPkg.getPriceOfBinByBinId;
+export { getPriceOfBinByBinId };
 import BN from "bn.js";
 import bs58 from "bs58";
 import { createRotatingConnection, getPinnedConnection } from "./rpc-rotator.js";

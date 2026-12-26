@@ -5,7 +5,7 @@ import { log } from "./logger.js";
 import { screenPools } from "./tools/screening.js";
 import { getSupertrend, normalizeTimeframe, TIMEFRAMES, checkUntouchedSupertrend } from "./tools/indicators.js";
 import { computeRange } from "./tools/range.js";
-import { deployLimitBuy, closePosition, claimFee, loadPool, getWallet } from "./tools/dlmm.js";
+import { deployLimitBuy, closePosition, claimFee, loadPool, getWallet, getPriceOfBinByBinId } from "./tools/dlmm.js";
 import { placeLimitOrderNative, cancelLimitOrderNative, closeLimitOrderNative, getLimitOrdersNative, humanToRaw } from "./tools/limitOrderNative.js";
 import { activeOrders, addOrder, updateOrder, closeOrder, closedOrders } from "./state.js";
 import { preflight, recordDeploy, liveExposure, getGuard } from "./tools/liveguard.js";
@@ -76,6 +76,43 @@ export async function evaluateCandidate(candidate) {
 
 
 /**
+ * Bobot alokasi amount per bin sesuai strategi.
+ *  - bid_ask : berat di bin TERDEKAT harga (entry cepat, sisa cadangan di bawah)
+ *  - spot    : rata di semua bin
+ *  - curve   : lonceng, puncak di tengah range (isi merata saat harga turun pelan)
+ * Index 0 = bin terdekat harga sekarang.
+ */
+export function binWeights(strategy, n) {
+  const s = String(strategy || "bid_ask").toLowerCase();
+  const w = [];
+  for (let i = 0; i < n; i++) {
+    const t = n === 1 ? 0.5 : i / (n - 1); // 0 = dekat, 1 = jauh
+    if (s === "spot") w.push(1);
+    else if (s === "curve") w.push(0.30 + 1.70 * Math.sin(Math.PI * (0.18 + 0.64 * t)));
+    else w.push(1.95 - 1.35 * t);
+  }
+  const sum = w.reduce((a, b) => a + b, 0) || 1;
+  return w.map((x) => x / sum);
+}
+
+/** Bagi totalRaw ke n bin sesuai bobot; sisa pembulatan dibagikan rata. */
+function splitByWeights(totalRaw, weights) {
+  const BN = totalRaw.constructor;
+  const n = weights.length;
+  const parts = weights.map((w) => totalRaw.muln(Math.round(w * 1e6)).divn(1e6));
+  const used = parts.reduce((a, b) => a.add(b), new BN(0));
+  const rest = totalRaw.sub(used);
+  if (rest.gtn(0)) {
+    const per = rest.divn(n);
+    const rem = rest.modn(n);
+    for (let i = 0; i < n; i++) {
+      parts[i] = parts[i].add(per).add(new (BN)(i < rem ? 1 : 0));
+    }
+  }
+  return parts;
+}
+
+/**
  * Deploy order untuk satu kandidat.
  * Mode "native" (default): limit order NATIVE DLMM — pasang bid/ask di bin tertentu.
  * Mode "lp": emulasi lama, posisi LP single-sided (deployLimitBuy).
@@ -132,12 +169,15 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
   // untuk range supertrend normal.
   const hardCap = Math.min(Number(config.order.maxBins || 69), 40);
   const nBins = Math.max(1, Math.min(hardCap, Number(ev.range.binsBelow) || 1));
-  const perBin = totalRaw.divn(nBins);
-  if (perBin.isZero()) throw new Error(`amount ${amountBase} ${quote} terlalu kecil untuk ${nBins} bin`);
+  // Alokasi per bin mengikuti strategi (bid_ask / spot / curve).
+  const weights = binWeights(config.order.strategyType, nBins);
+  const parts = splitByWeights(totalRaw, weights);
+  if (parts.every((x) => x.isZero())) throw new Error(`amount ${amountBase} ${quote} terlalu kecil untuk ${nBins} bin`);
 
   const bins = [];
   for (let i = 0; i < nBins; i++) {
-    bins.push({ id: isAskSide ? (i + 1) : -(i + 1), amount: perBin.toString() });
+    if (parts[i].isZero()) continue;
+    bins.push({ id: isAskSide ? (i + 1) : -(i + 1), amount: parts[i].toString() });
   }
   bins.sort((a, b) => a.id - b.id); // SDK minta ascending
 
@@ -152,6 +192,7 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
     ...res,
     pool: poolAddress,          // WAJIB: tanpa ini record state tanpa pool → crash saat management
     mode: "native",
+    strategy: String(config.order.strategyType || "bid_ask"),
     side: isAskSide ? "ask" : "bid",
     position: res.limitOrder,   // dipakai sebagai kunci state (cancel target)
     binIds: bins.map((b) => b.id),
@@ -318,6 +359,19 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
  * returnedPct = (quote yang sudah didapat + sisa quote kalau dibatalkan)
  *               / quote yang didepositkan - 1, dalam persen.
  */
+/**
+ * Harga dari SDK (getPriceOfBinByBinId / pool.getActiveBin) dihitung dari
+ * ratio RAW unit: Y_raw per X_raw. Untuk dipakai bersama angka human
+ * (swapped 29.19 token, deposit 0.05 SOL) harus dikoreksi desimal:
+ *   price_human = price_raw * 10^(decX - decY)
+ * Tanpa koreksi ini nilai X terdongkrak 10^3 dan PnL meledak (7363%).
+ */
+export function humanPrice(priceRaw, decX, decY) {
+  const v = Number(priceRaw);
+  if (!Number.isFinite(v) || v <= 0) return null;
+  return v * Math.pow(10, Number(decX) - Number(decY));
+}
+
 export async function settlementOfNative(order) {
   const poolAddress = order.pool;
   const limitOrderAddress = order.limitOrder || order.position;
@@ -325,21 +379,101 @@ export async function settlementOfNative(order) {
   const mine = list.find((x) => x.limitOrder === limitOrderAddress);
   if (!mine) return null;
 
-  const isAsk = Boolean(order.side === "ask" || mine.isAskSide);
-  const filled = isAsk ? Number(mine.totalFilledAmountX || 0) : Number(mine.totalFilledAmountY || 0);
-  const swapped = isAsk ? Number(mine.totalSwappedAmountY || 0) : Number(mine.totalSwappedAmountX || 0);
-  const left = isAsk ? Number(mine.totalUnfilledAmountX || 0) : Number(mine.totalUnfilledAmountY || 0);
-  const fee = isAsk ? Number(mine.totalFeeAmountY || 0) : Number(mine.totalFeeAmountX || 0);
-  const deposited = Number(order.depositAmount ?? (filled + left) ?? 0);
+  const { pool, price } = await loadPool(poolAddress);
+  const X = pool.tokenX.mint, Y = pool.tokenY.mint;
+  const qMint = String(order.quoteMint || "");
+  // harga human = quote per base (sudah dikoreksi desimal X vs Y)
+  const priceXY = humanPrice(price, X.decimals, Y.decimals);
+  if (!priceXY) return null;
 
-  if (!(deposited > 0)) return null;
-  const pct = ((swapped + left - deposited) / deposited) * 100;
+  // FIX: swapped/unfilled datang dalam DUA satuan berbeda (token X dan Y).
+  // Sebelumnya dicampur apa adanya (29 token base + 0.05 SOL) sehingga PnL
+  // meledak jadi 58385%. Semua dinilai dulu ke satuan QUOTE pakai harga pool.
+  const n = (v) => Number(v || 0);
+  const sX = n(mine.totalSwappedAmountX), sY = n(mine.totalSwappedAmountY);
+  const uX = n(mine.totalUnfilledAmountX), uY = n(mine.totalUnfilledAmountY);
+  const dX = n(mine.totalDepositAmountX), dY = n(mine.totalDepositAmountY);
+  const fX = n(mine.totalFilledAmountX), fY = n(mine.totalFilledAmountY);
+  const feeX = n(mine.totalFeeAmountX), feeY = n(mine.totalFeeAmountY);
+
+  // nilai dalam quote (Y): X dikonversi via priceXY
+  const inQuote = (x, y) => (qMint === String(Y.address) || !qMint ? y + x * priceXY : x + y / priceXY);
+
+  const depositQuote = inQuote(dX, dY);
+  const valueQuote = inQuote(sX + uX, sY + uY);
+  const filledQuote = inQuote(fX, fY);
+  const feeQuote = inQuote(feeX, feeY);
+  if (!(depositQuote > 0)) return null;
+
+  const pct = ((valueQuote - depositQuote) / depositQuote) * 100;
   return {
-    deposited, filled, swapped, left, fee,
+    depositQuote: Number(depositQuote.toFixed(6)),
+    valueQuote: Number(valueQuote.toFixed(6)),
+    filledQuote: Number(filledQuote.toFixed(6)),
+    feeQuote: Number(feeQuote.toFixed(6)),
     returnedPct: Number(pct.toFixed(3)),
-    filledPct: Number(((filled / deposited) * 100).toFixed(2)),
+    filledPct: Number(((filledQuote / depositQuote) * 100).toFixed(2)),
+    priceXY,
     limitOrderData: mine,
   };
+}
+
+
+/**
+ * Snapshot lengkap satu order untuk tampilan Telegram: harga range, status fill,
+ * PnL on-chain, jarak ke range, umur order.
+ */
+export async function orderSnapshot(order) {
+  const out = {
+    id: order.id, name: order.name, mode: order.mode || "lp",
+    side: order.side || null, strategy: order.strategy || config.order.strategyType,
+    depositAmount: Number(order.depositAmount ?? order.amountBase ?? 0),
+    quote: String(config.wallet.baseAsset || "SOL").toUpperCase(),
+    createdAt: order.createdAt, pool: order.pool,
+    limitOrder: order.limitOrder || order.position,
+    supertrend: order.supertrend, entryPrice: order.entryPrice,
+    timeframe: order.timeframe, highestPnlPct: order.highestPnlPct ?? 0,
+    binStep: null, activeBinId: null, priceNow: null,
+    rangeLow: null, rangeHigh: null, distancePct: null,
+    filledPct: null, pnlPct: null, binsPlaced: order.binIds?.length ?? null,
+    binsBelow: order.binsBelow, binsAbove: order.binsAbove, error: null,
+  };
+
+  try {
+    const { pool, activeBin, binStep, price } = await loadPool(order.pool);
+    out.binStep = binStep;
+    out.activeBinId = activeBin.binId;
+    out.priceNow = price;
+
+    out.priceNow = humanPrice(price, pool.tokenX.mint.decimals, pool.tokenY.mint.decimals);
+
+    const ids = (order.binIds || []).map(Number).filter(Number.isFinite);
+    if (ids.length) {
+      const offs = ids.map((id) => (order.relativeBins === false ? id : id));
+      const lo = Math.min(...offs), hi = Math.max(...offs);
+      const priceOf = (off) => humanPrice(
+        getPriceOfBinByBinId(activeBin.binId + off, binStep).toString(),
+        pool.tokenX.mint.decimals,
+        pool.tokenY.mint.decimals,
+      );
+      // bin negatif = di bawah harga → harga lebih rendah
+      out.rangeLow = offs.length ? Math.min(priceOf(lo), priceOf(hi)) : null;
+      out.rangeHigh = offs.length ? Math.max(priceOf(lo), priceOf(hi)) : null;
+      const nearest = offs.reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a), offs[0]);
+      if (out.priceNow > 0) out.distancePct = Number((((priceOf(nearest) - out.priceNow) / out.priceNow) * 100).toFixed(3));
+    }
+
+    if (order.mode === "native") {
+      const st = await settlementOfNative(order).catch(() => null);
+      if (st) { out.pnlPct = st.returnedPct; out.filledPct = st.filledPct; out.settlement = st; }
+    }
+    if (out.pnlPct == null && Number(order.entryPrice) > 0 && out.priceNow > 0) {
+      out.pnlPct = Number((((out.priceNow - Number(order.entryPrice)) / Number(order.entryPrice)) * 100).toFixed(3));
+    }
+  } catch (e) {
+    out.error = e.message;
+  }
+  return out;
 }
 
 /** Monitor order aktif: hitung PnL kasar, cek TP/SL/trailing. */
