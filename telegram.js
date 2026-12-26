@@ -237,6 +237,57 @@ function fmtNum(v, d = 6) {
   return n.toPrecision(4);
 }
 
+/**
+ * Chart bin gaya Meteora: kolom vertikal, harga di kiri, bar per bin.
+ *   ██  terisi penuh      ▓▓  sebagian      ░░  kosong
+ *   ◀  posisi harga sekarang / bin aktif
+ * Harga besar di ATAS (bin id besar = harga tinggi), matching tampilan web.
+ */
+function binChart(s, rows = 12) {
+  const bins = s.bins || [];
+  if (!bins.length) return null;
+
+  const q = String(config.wallet.baseAsset || "SOL").toUpperCase();
+  const maxW = 14;
+
+  // pilih jendela: kalau bin > rows, tampilkan area sekitar bin aktif dulu,
+  // lalu ringkas sisanya jadi penanda di tepi.
+  let win = bins, skippedTop = 0, skippedBottom = 0;
+  if (bins.length > rows) {
+    const anchor = bins.findIndex((b) => b.binId === s.activeBinId);
+    const idx = anchor >= 0 ? anchor : s.activeBinPos ?? Math.floor(bins.length / 2);
+    const start = Math.min(Math.max(0, idx - Math.floor(rows / 2)), bins.length - rows);
+    win = bins.slice(start, start + rows);
+    skippedBottom = start;
+    skippedTop = bins.length - (start + rows);
+  }
+
+  // urutan tampil: harga tinggi di atas → binId menurun
+  const view = [...win].reverse();
+  const lines = [];
+
+  for (const b of view) {
+    const w = b.filledPct >= 100 ? maxW : b.filledPct > 0 ? Math.max(1, Math.round((b.filledPct / 100) * maxW)) : 0;
+    const glyph = b.filledPct >= 100 ? "█" : b.filledPct > 0 ? "▓" : "░";
+    const bar = (w ? glyph.repeat(w) : "░").padEnd(maxW, "░");
+    const mark = b.isActive ? "◀" : " ";
+    lines.push(`${fmtNum(b.price).padEnd(11)} ${bar}${mark}`);
+  }
+
+  const head = [];
+  if (skippedTop > 0) head.push(`        ⋮ ${skippedTop} bin di atas`);
+  if (s.priceAboveRange) head.push(`        ▲ harga di ATAS range (belum masuk)`);
+  if (s.priceBelowRange) head.push(`        ▼ harga di BAWAH range (sudah lewat)`);
+
+  const foot = [];
+  if (skippedBottom > 0) foot.push(`        ⋮ ${skippedBottom} bin di bawah`);
+
+  const summary = `        ${s.binsFilled || 0} penuh · ${s.binsPartial || 0} sebagian · ` +
+    `${bins.length - (s.binsFilled || 0) - (s.binsPartial || 0)} kosong · ${bins.length} bin`;
+
+  return "\n" + [...head, ...lines, ...foot, summary].map((l) => "  " + l).join("\n");
+}
+
 /** Baris TP/SL dengan harga trigger (kalau sudah bisa dihitung). */
 function tpslLine(s) {
   const tp = s.takeProfitPct ?? config.exit.takeProfitPct;
@@ -285,10 +336,11 @@ export async function manageOrderText(id) {
     `PnL: ${(s.pnlPct ?? 0) >= 0 ? "🟢" : "🔴"} ${s.pnlPct ?? 0}% (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)`,
     s.filledPct != null ? `Terisi: ${s.filledPct}%` : null,
     `Range: ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)} · harga ${fmtNum(s.priceNow)}`,
+    binChart(s) ? `<b>Chart bin</b>` + binChart(s) : null,
     tpslLine(s).replace(/^  /, "").replace(`\n  trigger  :`, `\nTrigger   :`),
     ``,
     `<i>Close = batalkan limit order. Close+Swap = tutup lalu jual sisa token ke ${q}.</i>`,
-  ].filter(Boolean).join("\n");
+  ].filter((x) => x != null && x !== false).join("\n");
 
   return {
     text: body,
@@ -356,12 +408,13 @@ async function ordersText() {
       `  modal    : ${s.depositAmount} ${s.quote}`,
       `  PnL      : ${pnlEmoji} ${s.pnlPct ?? 0}%  (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)` + fillBar,
       `  range    : ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)}  (${s.binsPlaced || 0} bin)`,
+      binChart(s) ? `  chart    :` + binChart(s) : null,
       `  harga    : ${fmtNum(s.priceNow)}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
       `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  active bin ${s.activeBinId ?? "-"}`,
       tpslLine(s) +
         (config.exit.trailingEnabled ? `\n  trailing : ${config.exit.trailingTriggerPct}% → drop ${config.exit.trailingDropPct}%` : ""),
       `  umur     : ${fmtAge(s.createdAt)}  ·  ${s.limitOrder ? "<code>" + String(s.limitOrder).slice(0, 8) + "…</code>" : "-"}`,
-    ].join("\n");
+    ].filter((x) => x != null).join("\n");
   });
 
   const closed = ov.recentClosed.slice(0, 3).map((c) => `  • ${c.name} #${c.id} ${c.reason}${c.pnl != null ? ` ${c.pnl}%` : ""}`);

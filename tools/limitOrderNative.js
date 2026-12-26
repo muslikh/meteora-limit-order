@@ -27,7 +27,9 @@ async function sendAndConfirm(tx, signers, label, { retries = 2 } = {}) {
     // blockhash SEGAR tiap percobaan — blockhash basi = "block height exceeded"
     const bh = await conn.getLatestBlockhash("confirmed");
     tx.recentBlockhash = bh.blockhash;
-    tx.signature = undefined;
+    // JANGAN set tx.signature — di web3.js v1 itu getter-only, assignment
+    // melempar "Cannot set property signature which has only a getter" dan
+    // membuat close/TP-SL gagal total. Kosongkan array signatures saja.
     tx.signatures = [];
     tx.sign(...signers);
     const raw = tx.serialize();

@@ -573,6 +573,39 @@ export async function orderSnapshot(order) {
       const st = await settlementOfNative(order).catch(() => null);
       if (st) { out.pnlPct = st.returnedPct; out.filledPct = st.filledPct; out.settlement = st; }
 
+      // Peta per bin untuk bar visual: mana yang sudah terisi, mana yang belum.
+      // Sumbernya limitOrderBinData on-chain (bukan estimasi).
+      const decX = pool.tokenX.mint.decimals, decY = pool.tokenY.mint.decimals;
+      const priceOfBin = (id) => humanPrice(getPriceOfBinByBinId(id, binStep).toString(), decX, decY);
+      const bd = (st?.limitOrderData?.limitOrderBinData || [])
+        .map((b) => {
+          const dep = Number(b.depositAmountX || 0) + Number(b.depositAmountY || 0);
+          const unf = Number(b.unfilledAmountX || 0) + Number(b.unfilledAmountY || 0);
+          const filled = Math.max(0, dep - unf);
+          const binId = Number(b.binId);
+          return {
+            binId,
+            filledPct: dep > 0 ? Math.round((filled / dep) * 100) : 0,
+            empty: Boolean(b.empty) || unf <= 0,
+            price: Number.isFinite(binId) ? priceOfBin(binId) : null,
+            isActive: binId === activeBin.binId,
+          };
+        })
+        .filter((b) => Number.isFinite(b.binId))
+        .sort((a, b) => a.binId - b.binId);
+
+      out.bins = bd;
+      out.binsFilled = bd.filter((b) => b.filledPct >= 100).length;
+      out.binsPartial = bd.filter((b) => b.filledPct > 0 && b.filledPct < 100).length;
+      // indeks bin terdekat dengan active bin (posisi harga sekarang di dalam bar)
+      const act = activeBin.binId;
+      out.activeBinPos = bd.length
+        ? bd.reduce((best, b, i) => (Math.abs(b.binId - act) < Math.abs(bd[best].binId - act) ? i : best), 0)
+        : 0;
+      // harga di atas range = belum masuk (BID belum kena); di bawah = sudah lewat
+      out.priceAboveRange = bd.length ? act > bd[bd.length - 1].binId : null;
+      out.priceBelowRange = bd.length ? act < bd[0].binId : null;
+
       // Harga acuan TP/SL: hanya bagian yang SUDAH terisi yang ikut bergerak.
       // Modal yang belum terpakai tetap utuh sebagai quote, jadi TP/SL butuh
       // pergerakan harga yang jauh lebih besar kalau fill masih kecil.
