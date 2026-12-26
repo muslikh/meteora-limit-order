@@ -60,6 +60,7 @@ export async function sendMessage(text, keyboard = null) {
 
 function btn(label, data) { return { text: label, callback_data: data }; }
 const STRAT_LABEL = { bid_ask: "Bid-Ask", spot: "Spot", curve: "Curve" };
+const stratName = (v) => STRAT_LABEL[v] || String(v || "?");
 function toggle(key, label) { return btn(`${label}: ${config[key.section][key.field] ? "on" : "off"}`, `cfg:toggle:${key.name}`); }
 
 // ── peta key → lokasi di config ─────────────────────────────────────────────
@@ -308,7 +309,7 @@ export async function manageOrderText(id) {
   const body = [
     `🛠️ <b>Manage #${s.id} ${s.name}</b>`,
     ``,
-    `${side} · ${STRAT_LABEL[s.strategy] || s.strategy} · modal ${s.depositAmount} ${q}`,
+    `${side} · ${stratName(s.strategy)} · modal ${s.depositAmount} ${q}`,
     `PnL: ${(s.pnlPct ?? 0) >= 0 ? "🟢" : "🔴"} ${s.pnlPct ?? 0}% (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)`,
     s.filledPct != null ? `Terisi: ${s.filledPct}%` : null,
     `<b>Chart bin</b> · harga ${fmtNum(s.priceNow)}` + binChart(s),
@@ -379,12 +380,11 @@ export async function ordersText() {
     const fillBar = s.filledPct == null ? "" :
       `\n  isi      : ${s.filledPct}% (${(s.depositAmount * s.filledPct / 100).toFixed(4)}/${s.depositAmount} ${s.quote})`;
     return [
-      `#${s.id} <b>${s.name}</b>  ·  ${side} · ${STRAT_LABEL[s.strategy] || s.strategy}`,
+      `#${s.id} <b>${s.name}</b>  ·  ${side} · ${stratName(s.strategy)}`,
       `  modal    : ${s.depositAmount} ${s.quote}`,
       `  PnL      : ${pnlEmoji} ${s.pnlPct ?? 0}%  (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)` + fillBar,
       binChart(s) ? `  chart    :` + binChart(s) : null,
-      `  harga    : ${fmtNum(s.priceNow)}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
-      `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  active bin ${s.activeBinId ?? "-"}`,
+      `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  bin ${s.activeBinId ?? "-"}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
       tpslLine(s) +
         (config.exit.trailingEnabled ? `\n  trailing : ${config.exit.trailingTriggerPct}% → drop ${config.exit.trailingDropPct}%` : ""),
       `  umur     : ${fmtAge(s.createdAt)}  ·  ${s.limitOrder ? "<code>" + String(s.limitOrder).slice(0, 8) + "…</code>" : "-"}`,

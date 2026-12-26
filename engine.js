@@ -530,7 +530,11 @@ export async function setOrderTPSL(id, { takeProfitPct = null, stopLossPct = nul
 export async function orderSnapshot(order) {
   const out = {
     id: order.id, name: order.name, mode: order.mode || "lp",
-    side: order.side || null, strategy: order.strategy || config.order.strategyType,
+    // Order lama (dibuat sebelum dukungan strategi) tidak punya jejak strategi.
+    // Jangan pakai config saat ini — itu menyesatkan, karena isi bin on-chain
+    // mengikuti setting SAAT DEPLOY. Tampilkan null agar UI menulis "?".
+    side: order.side || null,
+    strategy: order.strategy || null,
     depositAmount: Number(order.depositAmount ?? order.amountBase ?? 0),
     quote: String(config.wallet.baseAsset || "SOL").toUpperCase(),
     createdAt: order.createdAt, pool: order.pool,
