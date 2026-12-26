@@ -92,7 +92,7 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
       amountBase,
       strategy: config.order.strategyType,
     });
-    return { ...res, mode: "lp", depositAmount: Number(amountBase) };
+    return { ...res, pool: poolAddress, mode: "lp", depositAmount: Number(amountBase) };
   }
 
   const { pool, activeBin, binStep } = await loadPool(poolAddress);
@@ -127,7 +127,11 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
   const depositMint = quoteIsY ? pool.tokenY.mint : pool.tokenX.mint;
   const totalRaw = humanToRaw(amountBase, Number(depositMint.decimals));
 
-  const nBins = Math.max(1, Math.min(Number(config.order.maxBins || 69), Number(ev.range.binsBelow) || 1));
+  // Batas atas jumlah bin: tiap bin array menampung 70 bin, dan makin banyak bin
+  // makin besar tx (dulu bisa "Transaction too large"). 40 bin aman + cukup
+  // untuk range supertrend normal.
+  const hardCap = Math.min(Number(config.order.maxBins || 69), 40);
+  const nBins = Math.max(1, Math.min(hardCap, Number(ev.range.binsBelow) || 1));
   const perBin = totalRaw.divn(nBins);
   if (perBin.isZero()) throw new Error(`amount ${amountBase} ${quote} terlalu kecil untuk ${nBins} bin`);
 
@@ -146,6 +150,7 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
 
   return {
     ...res,
+    pool: poolAddress,          // WAJIB: tanpa ini record state tanpa pool → crash saat management
     mode: "native",
     side: isAskSide ? "ask" : "bid",
     position: res.limitOrder,   // dipakai sebagai kunci state (cancel target)

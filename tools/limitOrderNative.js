@@ -5,30 +5,107 @@
 // Model on-chain: limit_order account adalah KEYPAIR baru (IDL: signer: true),
 // jadi tiap order punya keypair sendiri + kepemilikan owner di dalamnya.
 
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { createRequire } from "module";
+const _req = createRequire(import.meta.url);
+const _DLMM = _req("@meteora-ag/dlmm");
+const { deriveBinArray, getBinArrayInfoForNonContiguousBinIds } = _DLMM;
 import BN from "bn.js";
 import { log } from "../logger.js";
 import { config } from "../config.js";
 import { getConnection, getWallet, loadPool, invalidatePool, applyPriorityFee } from "./dlmm.js";
 import { getPinnedConnection } from "./rpc-rotator.js";
 
-async function sendAndConfirm(tx, signers, label) {
+async function sendAndConfirm(tx, signers, label, { retries = 2 } = {}) {
   const conn = getPinnedConnection(process.env.RPC_URL);
   if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
   applyPriorityFee(tx);
   tx.feePayer = getWallet().publicKey;
-  const bh = await conn.getLatestBlockhash();
-  tx.recentBlockhash = bh.blockhash;
-  tx.sign(...signers);
-  const raw = tx.serialize();
-  const sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 3 });
-  log("tx", `${label || "tx"} sent ${sig}`);
-  const res = await conn.confirmTransaction(
-    { signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight },
-    "confirmed",
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    // blockhash SEGAR tiap percobaan — blockhash basi = "block height exceeded"
+    const bh = await conn.getLatestBlockhash("confirmed");
+    tx.recentBlockhash = bh.blockhash;
+    tx.signature = undefined;
+    tx.signatures = [];
+    tx.sign(...signers);
+    const raw = tx.serialize();
+    let sig;
+    try {
+      sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 5 });
+    } catch (e) {
+      // tx sudah pernah masuk tapi belum terkonfirmasi → jangan kirim ulang
+      const m = String(e.message || "");
+      if (/already been processed|This transaction has already been/i.test(m)) {
+        log("tx", `${label || "tx"} sudah terkirim (duplikat) — lanjut tunggu`);
+        lastErr = e;
+        continue;
+      }
+      throw e;
+    }
+    log("tx", `${label || "tx"} sent ${sig}${attempt ? ` (retry ${attempt})` : ""}`);
+    try {
+      const res = await conn.confirmTransaction(
+        { signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight },
+        "confirmed",
+      );
+      if (res.value?.err) throw new Error(`tx gagal: ${JSON.stringify(res.value.err)}`);
+      return sig;
+    } catch (e) {
+      lastErr = e;
+      const m = String(e.message || "");
+      if (!/block height exceeded|expired|not confirmed|was not found/i.test(m)) throw e;
+      log("tx", `${label || "tx"} expired, ulangi dengan blockhash baru (${attempt + 1}/${retries})`);
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  }
+  throw lastErr || new Error(`${label || "tx"} gagal`);
+}
+
+/**
+ * Pra-buat bin array yang belum ada, di tx TERPISAH.
+ *
+ * Kenapa: placeLimitOrder() menambahkan initializeBinArray untuk tiap bin array
+ * yang belum ada ke tx yang sama. Untuk range lebar (puluhan bin = 2+ bin array)
+ * tx-nya jadi >1232 byte lalu ditolak "Transaction too large". Dengan membuat
+ * bin array lebih dulu (batch 4 per tx), tx placeLimitOrder tetap kecil.
+ */
+async function precreateBinArrays(pool, resolvedBinIds, payer) {
+  const conn = getPinnedConnection(process.env.RPC_URL);
+  const { binArrayIndexes } = getBinArrayInfoForNonContiguousBinIds(
+    resolvedBinIds,
+    pool.program.programId,
+    pool.pubkey,
   );
-  if (res.value?.err) throw new Error(`tx gagal: ${JSON.stringify(res.value.err)}`);
-  return sig;
+
+  const missing = [];
+  for (const idx of binArrayIndexes) {
+    const [key] = deriveBinArray(pool.pubkey, idx, pool.program.programId);
+    const ai = await conn.getAccountInfo(key);
+    if (!ai) missing.push(idx);
+  }
+  if (!missing.length) return 0;
+
+  const BATCH = 4;
+  let made = 0;
+  for (let i = 0; i < missing.length; i += BATCH) {
+    const chunk = missing.slice(i, i + BATCH);
+    const tx = new Transaction();
+    for (const idx of chunk) {
+      const [binArrayKey] = deriveBinArray(pool.pubkey, idx, pool.program.programId);
+      tx.add(
+        await pool.program.methods
+          .initializeBinArray(idx)
+          .accountsPartial({ binArray: binArrayKey, funder: payer, lbPair: pool.pubkey })
+          .instruction(),
+      );
+    }
+    await sendAndConfirm(tx, [getWallet()], `initBinArray x${chunk.length}`);
+    made += chunk.length;
+    log("lo", `bin array dibuat: ${chunk.length} (total ${made}/${missing.length})`);
+  }
+  return made;
 }
 
 /**
@@ -69,6 +146,13 @@ export async function placeLimitOrderNative({ poolAddress, isAskSide = false, bi
     log("lo", `quoteCreateLimitOrder gagal (lanjut): ${e.message}`);
   }
 
+  // buat bin array dulu supaya tx placeLimitOrder tidak kelebihan ukuran
+  const resolvedIds = parsedBins.map((b) => (relative ? b.id + activeBin.binId : b.id));
+  const madeArrays = await precreateBinArrays(pool, resolvedIds, wallet.publicKey).catch((e) => {
+    log("lo", `precreate bin array gagal (lanjut, SDK akan coba sendiri): ${e.message}`);
+    return 0;
+  });
+
   const tx = await pool.placeLimitOrder({
     owner: wallet.publicKey,
     payer: wallet.publicKey,
@@ -90,6 +174,8 @@ export async function placeLimitOrderNative({ poolAddress, isAskSide = false, bi
     binStep,
     price,
     bins: parsedBins.map((b) => ({ id: b.id, amount: b.amount.toString() })),
+    resolvedBinIds: resolvedIds,
+    binArraysCreated: madeArrays,
     quote,
   };
 }
@@ -130,6 +216,9 @@ export async function closeLimitOrderNative({ poolAddress, limitOrderAddress }) 
 
 /** Daftar limit order milik wallet di satu pool. */
 export async function getLimitOrdersNative(poolAddress) {
+  if (!poolAddress || typeof poolAddress !== "string" || poolAddress.length < 32) {
+    throw new Error(`pool address tidak valid: ${poolAddress}`);
+  }
   const { pool } = await loadPool(poolAddress);
   const wallet = getWallet();
   const list = await pool.getLimitOrderByUserAndLbPair(wallet.publicKey).catch(() => []);

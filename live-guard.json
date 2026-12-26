@@ -1,6 +1,11 @@
 {
   "enabledAt": "2026-12-26T03:33:57.723Z",
-  "lastDeployAt": 0,
-  "deploys": [],
+  "lastDeployAt": 1798256588967,
+  "deploys": [
+    {
+      "at": "2026-12-26T03:43:08.967Z",
+      "amount": 0.05
+    }
+  ],
   "haltedReason": null
 }
