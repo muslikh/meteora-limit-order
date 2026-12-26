@@ -111,7 +111,11 @@ export const config = {
   },
 
   ui: {
-    dryRun: process.env.DRY_RUN === "true",
+    // LIVE tooling: nilai persisted (user-config.json) menang; env DRY_RUN
+    // hanya jadi default. Sebelumnya dihitung mentah dari env tiap boot,
+    // jadi kalau user nyalain LIVE lewat Telegram terus service restart,
+    // balik lagi ke DRY RUN (env .env = true).
+    dryRun: bool(u.dryRun, process.env.DRY_RUN === "true"),
   },
 };
 

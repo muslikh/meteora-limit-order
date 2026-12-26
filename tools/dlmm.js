@@ -17,6 +17,7 @@ import bs58 from "bs58";
 import { createRotatingConnection } from "./rpc-rotator.js";
 import { log } from "../logger.js";
 import { config } from "../config.js";
+import { toRawAmount } from "../amount.js";
 
 const DLMM = DLMMPkg?.default || DLMMPkg;
 
@@ -60,6 +61,7 @@ async function confirmSignature(sig) {
 
 async function sendAndConfirm(tx, signers, label) {
   const conn = getConnection();
+  if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
   applyPriorityFee(tx);
   tx.feePayer = getWallet().publicKey;
   const bh = await conn.getLatestBlockhash();
@@ -103,13 +105,31 @@ export async function deployLimitBuy({ poolAddress, binsBelow, binsAbove = 0, am
   const strategyType = map[String(strategy).toLowerCase()] ?? StrategyType.BidAsk;
 
   const newPosition = Keypair.generate();
-  const lamports = Math.floor(Number(amountBase) * 1e9);
+
+  // FIX: jangan asumsikan quote = tokenY. Di banyak pool (mis. SOL/USDC) SOL
+  // justru tokenX. Deposit ke mint yang benar, kalau tidak tx akan memasukkan
+  // token yang salah ke bin.
+  const quoteSym = String(config.wallet.baseAsset || "SOL").toUpperCase();
+  const symOf = (t) => String(t?.mint?.symbol || t?.mint?.name || "").toUpperCase();
+  const yIsQuote = symOf(pool.tokenY) === quoteSym;
+  const xIsQuote = symOf(pool.tokenX) === quoteSym;
+  if (!yIsQuote && !xIsQuote) {
+    throw new Error(`quote ${quoteSym} tidak ada di pool (X=${symOf(pool.tokenX) || "?"} Y=${symOf(pool.tokenY) || "?"})`);
+  }
+  const quoteIsY = yIsQuote;
+  const quoteDecimals = Number((quoteIsY ? pool.tokenY : pool.tokenX).mint.decimals);
+  if (!Number.isInteger(quoteDecimals) || quoteDecimals < 0 || quoteDecimals > 18) {
+    throw new Error(`decimals quote tidak valid: ${quoteDecimals}`);
+  }
+  // toRawAmount memotong (tidak membulatkan ke atas) supaya tidak pernah minta
+  // lebih dari saldo karena float artefak.
+  const rawQuote = toRawAmount(amountBase, quoteDecimals);
 
   const tx = await pool.initializePositionAndAddLiquidityByStrategy({
     positionPubKey: newPosition.publicKey,
     user: wallet.publicKey,
-    totalXAmount: new BN(0),
-    totalYAmount: new BN(lamports),
+    totalXAmount: quoteIsY ? new BN(0) : new BN(rawQuote),
+    totalYAmount: quoteIsY ? new BN(rawQuote) : new BN(0),
     strategy: { maxBinId, minBinId, strategyType },
     slippage: Math.round(Number(config.order.slippagePct || 1) * 100),
   });

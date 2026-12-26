@@ -3,6 +3,7 @@ import fs from "fs";
 import { config, MIN_MCAP_FLOOR } from "./config.js";
 import { log } from "./logger.js";
 import { getOverview, runScreeningCycle, runManagementCycle, deployForPool } from "./engine.js";
+import { preflight, armLive, disarmLive, halt, getGuard, liveExposure } from "./tools/liveguard.js";
 import { activeOrders, closedOrders } from "./state.js";
 import { closePosition } from "./tools/dlmm.js";
 import { normalizeTimeframe } from "./tools/indicators.js";
@@ -64,6 +65,8 @@ const KEYS = {
   maxOrders: ["order", "maxOrders"],
   orderCooldownMinutes: ["order", "cooldownMinutes"],
   orderStrategy: ["order", "strategyType"],
+  orderMode: ["order", "mode"],
+  dryRun: ["ui", "dryRun"],
   takeProfitPct: ["exit", "takeProfitPct"],
   stopLossPct: ["exit", "stopLossPct"],
   trailingEnabled: ["exit", "trailingEnabled"],
@@ -76,6 +79,8 @@ const KEYS = {
   screeningIntervalMin: ["schedule", "screeningIntervalMin"],
   managementIntervalMin: ["schedule", "managementIntervalMin"],
   gasReserve: ["risk", "gasReserve"],
+  maxDeployTotal: ["risk", "maxDeployTotal"],
+  orderSlippagePct: ["order", "slippagePct"],
 };
 
 function getVal(name) {
@@ -137,6 +142,7 @@ function renderMenu(page = "main") {
     rows.push([btn("⏱️ Schedule", "cfg:page:schedule")]);
     rows.push([btn("🔎 Screen sekarang", "act:screen"), btn("📂 Orders", "act:orders")]);
     rows.push([btn("🛡️ Status", "act:status"), btn("📉 Manage (cek TP/SL)", "act:manage")]);
+    rows.push([btn(config.ui.dryRun ? "🔴 LIVE: NYALA (aktifkan)" : "🟢 LIVE: ON (matikan)", "act:toggleLive")]);
   } else if (page === "screening") {
     rows.push([inputBtn("minMcap", "Min MCap $ (≥1M)"), inputBtn("maxMcap", "Max MCap $")]);
     rows.push([inputBtn("minTvl", "Min TVL $"), inputBtn("maxTvl", "Max TVL $")]);
@@ -166,7 +172,14 @@ function renderMenu(page = "main") {
       btn(`${config.order.strategyType === "bid_ask" ? "✅ " : ""}Bid-Ask`, "cfg:set:orderStrategy:bid_ask"),
       btn(`${config.order.strategyType === "spot" ? "✅ " : ""}Spot`, "cfg:set:orderStrategy:spot"),
     ]);
+    rows.push([
+      btn(`${config.order.mode === "native" ? "✅ " : ""}Native LO`, "cfg:set:orderMode:native"),
+      btn(`${config.order.mode === "lp" ? "✅ " : ""}LP emulasi`, "cfg:set:orderMode:lp"),
+    ]);
+    rows.push([inputBtn("orderSlippagePct", "Slippage %", 2), inputBtn("maxDeployTotal", "Max exposure", 2)]);
     rows.push([btn(`Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"}`, "act:toggleAutoDeploy")]);
+    rows.push([btn(`🟢 LIVE: ${config.ui.dryRun ? "off (DRY RUN)" : "ON"}`, "act:toggleLive")]);
+    rows.push([btn("🔍 Preflight LIVE", "act:preflight"), btn("⛔ HALT", "act:halt")]);
     rows.push([btn("⬅️ Main", "cfg:page:main"), btn("🔄 Refresh", "cfg:page:order")]);
   } else if (page === "exit") {
     rows.push([inputBtn("takeProfitPct", "TP %", 2), inputBtn("stopLossPct", "SL %", 2)]);
@@ -186,7 +199,7 @@ function renderMenu(page = "main") {
     `bin ${config.order.minBins}–${config.order.maxBins}\n` +
     `MCap $${config.screening.minMcap}–${config.screening.maxMcap ?? "∞"} | TVL $${config.screening.minTvl} | vol $${config.screening.minVolume}\n` +
     `Order ${config.order.amountSol} SOL × ${config.order.maxOrders} | TP ${config.exit.takeProfitPct}% / SL ${config.exit.stopLossPct}%\n` +
-    `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"}`;
+    `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"}\nMode: ${config.order.mode} | <b>${config.ui.dryRun ? "🔴 DRY RUN" : "🟢 LIVE"}</b>`;
   return { text: header, keyboard: rows };
 }
 
@@ -194,7 +207,7 @@ function ordersText() {
   const ov = getOverview();
   if (!ov.orders.length) return `📂 Tidak ada order aktif (max ${ov.max}).`;
   const lines = ov.orders.map((o, i) =>
-    `${i + 1}. ${o.name} (#${o.id}) — pool ${o.pool}\n` +
+    `${i + 1}. ${o.name} (#${o.id}) — ${o.mode === "native" ? `native ${o.side || ""}` : "lp"} pool ${o.pool}\n` +
     `   bins ${o.binsBelow}↓/${o.binsAbove}↑ | ST ${o.supertrend} | entry ${o.entryPrice} | high ${o.highestPnlPct}%`
   );
   const closed = ov.recentClosed.map((c) => `• ${c.name} (#${c.id}) ${c.reason}${c.pnl != null ? ` ${c.pnl}%` : ""}`);
@@ -229,12 +242,79 @@ async function handleCallback(cb) {
       return sendMessage(ordersText(), [[btn("🔄", "act:orders")], [btn("🏠 Menu", "cfg:page:main")]]);
     }
     if (action === "status") {
-      return sendMessage(`🛡️ Status\n\nMode: ${config.ui.dryRun ? "DRY RUN" : "LIVE"}\nTF: ${config.supertrend.timeframe}\nOrder: ${config.order.amountSol} SOL\nOpen: ${activeOrders().length}/${config.order.maxOrders}\nTrading: ${config.schedule.autoTradingEnabled ? "on" : "off"}`, [[btn("🏠 Menu", "cfg:page:main")]]);
+      const liveWallet = (await import("./tools/dlmm.js")).getWallet().publicKey.toBase58();
+      const g = getGuard();
+      const open = activeOrders();
+      const used = liveExposure(open);
+      const cap = Number(config.risk?.maxDeployTotal ?? 1);
+      const cdLeft = g.lastDeployAt ? Math.max(0, Math.round((Number(config.order.cooldownMinutes ?? 30) * 60_000 - (Date.now() - g.lastDeployAt)) / 1000)) : 0;
+      const lines = [
+        `Mode: <b>${config.ui.dryRun ? "DRY RUN" : "LIVE"}</b>${g.haltedReason ? ` (HALT: ${g.haltedReason})` : ""}`,
+        `Wallet: <code>${liveWallet}</code>`,
+        `TF: ${config.supertrend.timeframe} | arah ${config.supertrend.direction}`,
+        `Order: ${config.order.amountSol} ${config.wallet.baseAsset} × ${config.order.maxOrders} | mode ${config.order.mode}`,
+        `Exposure: ${used.toFixed(3)}/${cap} ${config.wallet.baseAsset}`,
+        `Open: ${open.length}/${config.order.maxOrders}`,
+        `Cooldown: ${cdLeft > 0 ? `${cdLeft}s lagi` : "siap"}`,
+        `Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"} | Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"}`,
+      ];
+      return sendMessage(`🛡️ Status\n\n${lines.join("\n")}`, [[btn("🔍 Preflight", "act:preflight"), btn("📂 Orders", "act:orders")], [btn("🏠 Menu", "cfg:page:main")]]);
     }
     if (action === "manage") {
       const r = await runManagementCycle();
       const lines = (r.reports || []).map((x) => x.error ? `• #${x.id}: ${x.error}` : `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${x.closed ? ` → CLOSED (${x.closed})` : ""}`);
       return sendMessage(`📉 Management: ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [[btn("🏠 Menu", "cfg:page:main")]]);
+    }
+    if (action === "toggleLive") {
+      if (!config.ui.dryRun) {
+        config.ui.dryRun = true;
+        disarmLive("dimatikan dari Telegram");
+        persist();
+        return sendMessage("🔴 Mode DRY RUN aktif — tx tidak akan dikirim.", [[btn("🏠 Menu", "cfg:page:main")]]);
+      }
+      // preflight WAJIB lolos sebelum tombol konfirmasi muncul
+      const pf = await preflight().catch((e) => ({ ok: false, checks: [{ name: "preflight", ok: false, detail: e.message }] }));
+      const lines = pf.checks.map((c) => `${c.ok ? "✅" : "❌"} ${c.name}: ${c.detail}`).join("\n");
+      if (!pf.ok) {
+        return sendMessage(
+          `⛔ <b>Preflight GAGAL — LIVE tidak dinyalakan</b>\n\n${lines}\n\nPerbaiki dulu, lalu coba lagi.`,
+          [[btn("🔄 Preflight ulang", "act:preflight")], [btn("🏠 Menu", "cfg:page:main")]]
+        );
+      }
+      return sendMessage(
+        `⚠️ <b>Aktifkan LIVE?</b>\n\n${lines}\n\nWallet <code>${pf.wallet}</code>\nOrder ${config.order.amountSol} ${config.wallet.baseAsset} × ${config.order.maxOrders} | max exposure ${config.risk.maxDeployTotal}`,
+        [[btn("✅ Ya, LIVE", "act:liveConfirm")], [btn("❌ Batal", "cfg:page:order")]]
+      );
+    }
+    if (action === "liveConfirm") {
+      let pf;
+      try {
+        pf = await armLive();   // preflight dijalankan ulang di sini (bukan hanya UI)
+      } catch (e) {
+        return sendMessage(`⛔ LIVE dibatalkan — ${e.message}`, [[btn("🔄 Preflight", "act:preflight")], [btn("🏠 Menu", "cfg:page:main")]]);
+      }
+      config.ui.dryRun = false;
+      process.env.DRY_RUN = "false";
+      persist();
+      log("mode", `LIVE diaktifkan dari Telegram (${pf.wallet})`);
+      return sendMessage(
+        `🟢 <b>LIVE aktif</b>\nTx akan dikirim on-chain.\n\nWallet <code>${pf.wallet}</code>\nTF ${config.supertrend.timeframe} | ${config.order.amountSol} ${config.wallet.baseAsset} × ${config.order.maxOrders} | mode ${config.order.mode}\nExposure cap ${config.risk.maxDeployTotal} | cooldown ${config.order.cooldownMinutes}m`,
+        [[btn("🏠 Menu", "cfg:page:main")]]
+      );
+    }
+    if (action === "preflight") {
+      const pf = await preflight().catch((e) => ({ ok: false, checks: [{ name: "preflight", ok: false, detail: e.message }], wallet: "-", solBal: 0 }));
+      const lines = pf.checks.map((c) => `${c.ok ? "✅" : "❌"} ${c.name}: ${c.detail}`).join("\n");
+      return sendMessage(
+        `${pf.ok ? "🟢" : "🔴"} <b>Preflight ${pf.ok ? "LULUS" : "GAGAL"}</b>\n\n${lines}\n\nSOL ${Number(pf.solBal || 0).toFixed(6)} | Mode ${config.ui.dryRun ? "DRY RUN" : "LIVE"}`,
+        [[btn("🔄 Ulang", "act:preflight")], [btn("🏠 Menu", "cfg:page:main")]]
+      );
+    }
+    if (action === "halt") {
+      halt("halt manual dari Telegram");
+      persist();
+      log("guard", "HALT dari Telegram — semua tx diblokir");
+      return sendMessage("⛔ <b>HALT</b> — bot berhenti kirim tx (DRY RUN). Order terbuka TIDAK ditutup otomatis.", [[btn("🏠 Menu", "cfg:page:main")]]);
     }
     if (action === "toggleAutoDeploy") {
       config.schedule.autoDeploy = !config.schedule.autoDeploy;

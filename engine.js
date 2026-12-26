@@ -8,6 +8,7 @@ import { computeRange } from "./tools/range.js";
 import { deployLimitBuy, closePosition, claimFee, loadPool, getWallet } from "./tools/dlmm.js";
 import { placeLimitOrderNative, cancelLimitOrderNative, closeLimitOrderNative, getLimitOrdersNative, humanToRaw } from "./tools/limitOrderNative.js";
 import { activeOrders, addOrder, updateOrder, closeOrder, closedOrders } from "./state.js";
+import { preflight, recordDeploy, liveExposure, getGuard } from "./tools/liveguard.js";
 
 const inFlight = new Set();
 
@@ -136,6 +137,67 @@ export async function deployOrder({ poolAddress, candidate, ev, amountBase }) {
   };
 }
 
+
+
+
+/**
+ * Guard tambahan khusus jalur LIVE. Dipisah dari assertDeployFundsSafe supaya
+ * DRY RUN tetap bisa mensimulasikan tanpa terblokir exposure/cooldown.
+ */
+export async function assertLiveGuards(candidate, amountBase) {
+  const g = getGuard();
+  if (g.haltedReason) throw new Error(`bot di-halt: ${g.haltedReason}`);
+
+  const cap = Number(config.risk?.maxDeployTotal ?? 1);
+  const open = activeOrders();
+  const used = liveExposure(open);
+  if (open.length > 0 && used + Number(amountBase) > cap) {
+    throw new Error(`exposure ${used.toFixed(3)}+${amountBase} > cap ${cap}`);
+  }
+
+  const cdMs = Number(config.order.cooldownMinutes ?? 30) * 60_000;
+  const since = Date.now() - Number(g.lastDeployAt || 0);
+  if (g.lastDeployAt && since < cdMs) {
+    throw new Error(`cooldown ${Math.round((cdMs - since) / 1000)}s lagi`);
+  }
+
+  const pf = await preflight({ poolAddress: candidate?.pool, amountBase });
+  const bad = pf.checks.filter((x) => !x.ok);
+  if (bad.length) throw new Error(`preflight: ${bad.map((x) => `${x.name} (${x.detail})`).join("; ")}`);
+}
+
+/** Guard balance sebelum deploy LIVE: solde quote + gas harus cukup. */
+export async function assertDeployFundsSafe(candidate, ev, amountBase) {
+  const { getConnection, getWallet, loadPool } = await import("./tools/dlmm.js");
+  const { config } = await import("./config.js");
+  const conn = getConnection();
+  const wallet = getWallet();
+  const bal = await conn.getBalance(wallet.publicKey);
+  const gas = Number(config.risk?.gasReserve ?? 0.02);
+  // order native: butuh quote token (bukan SOL) → cek ATA quote
+  const quote = String(config.wallet.baseAsset || "SOL").toUpperCase();
+  let enough = true;
+  if (quote === "SOL") {
+    enough = bal / 1e9 >= Number(amountBase) + gas;
+  } else {
+    const { pool: p } = await loadPool(candidate.pool).catch(() => ({}));
+    // quote bisa di tokenX (orientasi ask) atau tokenY (orientasi bid) — pilih mint
+    // yang simbolnya cocok dengan baseAsset; kalau simbol tidak tersedia pakai
+    // tokenY lalu tokenX.
+    const symOf = (t) => String(t?.mint?.symbol || "").toUpperCase();
+    const match = [p?.tokenY, p?.tokenX].find((t) => symOf(t) === quote) || p?.tokenY || p?.tokenX;
+    const quoteMint = match?.mint;
+    if (quoteMint?.address) {
+      const ata = (await import("@solana/spl-token")).getAssociatedTokenAddressSync(new (await import("@solana/web3.js")).PublicKey(quoteMint.address), wallet.publicKey);
+      const ti = await conn.getTokenAccountBalance(ata).catch(() => null);
+      const have = ti ? Number(ti.value?.uiAmount ?? 0) : 0;
+      enough = have >= Number(amountBase);
+    } else enough = false;
+  }
+  if (!enough) throw new Error(`saldo ${quote} tidak cukup untuk deploy ${amountBase} ${quote} (perlu +${gas} SOL gas)`);
+  return { enough };
+}
+
 /** Cari order yang bisa dipasang sekarang. */
 export async function runScreeningCycle({ silent = false } = {}) {
   if (!config.schedule.autoTradingEnabled) {
@@ -170,7 +232,12 @@ export async function runScreeningCycle({ silent = false } = {}) {
         continue;
       }
       // auto deploy — limit order NATIVE (mode=single-sided LP kalau config.order.mode = "lp")
+      if (!config.ui.dryRun) {
+        await assertDeployFundsSafe(c, ev, config.order.amountSol);
+        await assertLiveGuards(c, config.order.amountSol);
+      }
       const res = await deployOrder({ poolAddress: c.pool, candidate: c, ev, amountBase: config.order.amountSol });
+      if (!config.ui.dryRun) recordDeploy(config.order.amountSol);
       addOrder({
         ...res,
         name: c.name, mint,
@@ -196,14 +263,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
 /** Tutup limit order native: cancel semua bin lalu close akun (reclaim rent). */
 export async function closeNativeOrder({ poolAddress, limitOrderAddress, order = null }) {
   const txs = [];
-  let binIds = order?.binIds;
-  if (!binIds || !binIds.length) {
-    // ambil dari on-chain
-    const list = await getLimitOrdersNative(poolAddress);
-    const mine = list.find((x) => x.limitOrder === limitOrderAddress);
-    binIds = (mine?.binIds || mine?.bins?.map((b) => b.id) || []).map((n) => Number(n));
-  }
+  // Batch: refresh on-chain supaya hanya bin yang MASIH unfilled di-cancel.
+  // Bin yang sudah terisi penuh akan error "InvalidCancelLimitOrderParameters".
+  const list = await getLimitOrdersNative(poolAddress).catch(() => []);
+  const mine = list.find((x) => x.limitOrder === limitOrderAddress);
+  let binIds = (mine?.openBinIds || order?.openBinIds || order?.binIds || []).map((n) => Number(n));
   if (binIds.length) {
+    log("exit", `cancel ${binIds.length} bin @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)}`);
     const c = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
     txs.push(c.tx);
   }
@@ -268,7 +334,12 @@ export async function deployForPool(pool, { amount = null } = {}) {
   if (range.reason) throw new Error(range.reason);
 
   const ev = { range, price: ind.price, supertrend: ind.supertrend.value, timeframe: tf, direction: ind.supertrend.direction };
+  if (!config.ui.dryRun) {
+    await assertDeployFundsSafe(pool, ev, amount ?? config.order.amountSol);
+    await assertLiveGuards(pool, amount ?? config.order.amountSol);
+  }
   const res = await deployOrder({ poolAddress: address, candidate: pool, ev, amountBase: amount ?? config.order.amountSol });
+  if (!config.ui.dryRun) recordDeploy(amount ?? config.order.amountSol);
   const rec = addOrder({
     ...res, name, mint: mintToUse, supertrend: ind.supertrend.value, timeframe: tf,
     entryPrice: ind.price, takeProfitPct: config.exit.takeProfitPct,
@@ -283,7 +354,8 @@ export function getOverview() {
     open: open.length,
     max: config.order.maxOrders,
     orders: open.map((o) => ({
-      id: o.id, name: o.name, pool: o.pool.slice(0, 10), position: o.position.slice(0, 10),
+      id: o.id, name: o.name, pool: o.pool.slice(0, 10), position: String(o.position || "").slice(0, 10),
+      mode: o.mode || "lp", side: o.side || null,
       binsBelow: o.binsBelow, binsAbove: o.binsAbove, supertrend: o.supertrend,
       entryPrice: o.entryPrice, timeframe: o.timeframe, highestPnlPct: o.highestPnlPct,
     })),

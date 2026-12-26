@@ -13,6 +13,7 @@ import { getConnection, getWallet, loadPool, invalidatePool, applyPriorityFee } 
 
 async function sendAndConfirm(tx, signers, label) {
   const conn = getConnection();
+  if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
   applyPriorityFee(tx);
   tx.feePayer = getWallet().publicKey;
   const bh = await conn.getLatestBlockhash();
