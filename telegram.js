@@ -188,7 +188,7 @@ function renderMenu(page = "main") {
     rows.push([inputBtn("supertrendTouchTolerancePct", "Toleransi sentuh (%)", 2)]);
     rows.push([btn("⬅️ Main", "cfg:page:main"), btn("🔄 Refresh", "cfg:page:indicators")]);
   } else if (page === "order") {
-    rows.push([inputBtn("orderAmountSol", "Amount (SOL)", 3), inputBtn("maxOrders", "Max orders")]);
+    rows.push([inputBtn("orderAmountSol", "Amount (SOL)", 3), inputBtn("maxOrders", "Max posisi")]);
     rows.push([inputBtn("minBins", "Min bins"), inputBtn("maxBins", "Max bins")]);
     rows.push([inputBtn("orderCooldownMinutes", "Cooldown (m)")]);
     rows.push([

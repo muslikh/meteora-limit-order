@@ -11,6 +11,38 @@ import { activeOrders, addOrder, updateOrder, closeOrder, closedOrders } from ".
 import { preflight, recordDeploy, liveExposure, getGuard } from "./tools/liveguard.js";
 
 const inFlight = new Set();
+const CLOSE_LABEL = {
+  takeProfit: "\ud83c\udfaf Take Profit",
+  stopLoss: "\ud83d\uded1 Stop Loss",
+  trailing: "\ud83d\udcc9 Trailing Stop",
+  manual: "\ud83d\udd34 Manual Close",
+  "manual-close-swap": "\ud83d\udd04 Manual Close + Swap",
+  "close-error": "\u26a0\ufe0f Gagal Tutup Posisi",
+};
+
+/** Kirim notifikasi ke Telegram saat posisi tertutup (auto atau manual). */
+async function notifyClosed({ id, name, reason, pnlPct, txs = [], swap = null, error = null }) {
+  try {
+    const { sendMessage } = await import("./telegram.js");
+    const label = CLOSE_LABEL[reason] || reason || "Posisi ditutup";
+    const pnl = pnlPct != null && Number.isFinite(Number(pnlPct))
+      ? (Number(pnlPct) >= 0 ? "\ud83d\udfe2 +" : "\ud83d\udd34 ") + Number(pnlPct).toFixed(2) + "%"
+      : "-";
+    const lines = [
+      `<b>Posisi ditutup</b> — ${label}`,
+      "",
+      `#${id} <b>${name}</b>`,
+      `PnL: ${pnl}`,
+    ];
+    if (swap) lines.push(`Swap: OK ${String(swap.signature || "").slice(0, 12)}...`);
+    if (error) lines.push(`Catatan: ${String(error).slice(0, 160)}`);
+    if (txs && txs.length) lines.push(`Tx: <code>${String(txs[0]).slice(0, 16)}...</code>`);
+    await sendMessage(lines.join("\n"));
+  } catch (e) {
+    log("notify_error", `gagal kirim notifikasi close #${id}: ${e.message}`);
+  }
+}
+
 
 /**
  * Nilai satu kandidat: hitung supertrend, lalu range bin.
@@ -457,6 +489,7 @@ export async function closeOrderManual(id, { swap = false, reason = "manual" } =
   const result = { txs: res.txs, pnlPct, settlement, swap: swapRes };
   closeOrder(o.id, reason, result);
   log("exit", `order #${o.id} ${o.name} ditutup manual${swapRes ? ` + swap ${swapRes.signature.slice(0, 12)}` : swapError ? ` (swap gagal: ${swapError})` : ""}`);
+  await notifyClosed({ id: o.id, name: o.name, reason, pnlPct, txs: res.txs, swap: swapRes, error: swapError });
   return { closed: true, txs: res.txs, swap: swapRes, swapError, pnlPct, settlement };
 }
 
@@ -743,6 +776,7 @@ export async function runManagementCycle() {
         closeOrder(o.id, shouldClose, result);
         reports.push({ id: o.id, name: o.name, closed: shouldClose, pnlPct: Number(pnlPct.toFixed(2)), txs: res.txs, settlement });
         log("exit", `${o.name} closed by ${shouldClose} pnl ${pnlPct.toFixed(2)}%`);
+        await notifyClosed({ id: o.id, name: o.name, reason: shouldClose, pnlPct, txs: res.txs });
       } else {
         reports.push({
           id: o.id, name: o.name, pnlPct: Number(pnlPct.toFixed(2)), highest: Number(highest.toFixed(2)),
@@ -753,6 +787,7 @@ export async function runManagementCycle() {
     } catch (e) {
       log("mgmt_error", `order #${o.id} ${o.name}: ${e.message}`);
       reports.push({ id: o.id, name: o.name, error: e.message });
+      await notifyClosed({ id: o.id, name: o.name, reason: "close-error", pnlPct: null, error: e.message });
     }
   }
   return { orders: orders.length, reports };
