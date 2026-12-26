@@ -572,6 +572,19 @@ export async function orderSnapshot(order) {
     if (order.mode === "native") {
       const st = await settlementOfNative(order).catch(() => null);
       if (st) { out.pnlPct = st.returnedPct; out.filledPct = st.filledPct; out.settlement = st; }
+
+      // Harga acuan TP/SL: hanya bagian yang SUDAH terisi yang ikut bergerak.
+      // Modal yang belum terpakai tetap utuh sebagai quote, jadi TP/SL butuh
+      // pergerakan harga yang jauh lebih besar kalau fill masih kecil.
+      if (st && st.filledQuote > 0 && out.priceNow > 0) {
+        const unfilled = Math.max(0, st.depositQuote - st.filledQuote);
+        const fracFor = (targetPct) => (st.depositQuote * (1 + targetPct / 100) - unfilled) / st.filledQuote - 1;
+        const tp = out.takeProfitPct, sl = out.stopLossPct;
+        out.tpMovePct = Number((fracFor(tp) * 100).toFixed(2));
+        out.slMovePct = Number((fracFor(sl) * 100).toFixed(2));
+        out.tpPrice = out.priceNow * (1 + fracFor(tp));
+        out.slPrice = out.priceNow * (1 + fracFor(sl));
+      }
     }
     if (out.pnlPct == null && Number(order.entryPrice) > 0 && out.priceNow > 0) {
       out.pnlPct = Number((((out.priceNow - Number(order.entryPrice)) / Number(order.entryPrice)) * 100).toFixed(3));
@@ -629,6 +642,7 @@ export async function runManagementCycle() {
         reports.push({
           id: o.id, name: o.name, pnlPct: Number(pnlPct.toFixed(2)), highest: Number(highest.toFixed(2)),
           native: o.mode === "native", filledPct: settlement?.filledPct ?? null,
+          takeProfitPct: tp, stopLossPct: sl,
         });
       }
     } catch (e) {

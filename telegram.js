@@ -237,6 +237,19 @@ function fmtNum(v, d = 6) {
   return n.toPrecision(4);
 }
 
+/** Baris TP/SL dengan harga trigger (kalau sudah bisa dihitung). */
+function tpslLine(s) {
+  const tp = s.takeProfitPct ?? config.exit.takeProfitPct;
+  const sl = s.stopLossPct ?? config.exit.stopLossPct;
+  let line = `  TP/SL    : +${tp}% / ${sl}%`;
+  if (s.tpPrice != null && s.slPrice != null) {
+    line += `\n  trigger  : TP ~${fmtNum(s.tpPrice)} (${s.tpMovePct > 0 ? "+" : ""}${s.tpMovePct}%) · SL ~${fmtNum(s.slPrice)} (${s.slMovePct}%)`;
+  } else if (s.filledPct != null && s.filledPct < 1) {
+    line += `\n  trigger  : belum bisa dihitung (baru terisi ${s.filledPct}%)`;
+  }
+  return line;
+}
+
 function fmtAge(iso) {
   if (!iso) return "-";
   const ms = Date.now() - new Date(iso).getTime();
@@ -272,7 +285,7 @@ export async function manageOrderText(id) {
     `PnL: ${(s.pnlPct ?? 0) >= 0 ? "🟢" : "🔴"} ${s.pnlPct ?? 0}% (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)`,
     s.filledPct != null ? `Terisi: ${s.filledPct}%` : null,
     `Range: ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)} · harga ${fmtNum(s.priceNow)}`,
-    `TP: <b>+${tp}%</b> · SL: <b>${sl}%</b>`,
+    tpslLine(s).replace(/^  /, "").replace(`\n  trigger  :`, `\nTrigger   :`),
     ``,
     `<i>Close = batalkan limit order. Close+Swap = tutup lalu jual sisa token ke ${q}.</i>`,
   ].filter(Boolean).join("\n");
@@ -345,8 +358,8 @@ async function ordersText() {
       `  range    : ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)}  (${s.binsPlaced || 0} bin)`,
       `  harga    : ${fmtNum(s.priceNow)}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
       `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  active bin ${s.activeBinId ?? "-"}`,
-      `  TP/SL    : +${config.exit.takeProfitPct}% / ${config.exit.stopLossPct}%` +
-        (config.exit.trailingEnabled ? ` · trail ${config.exit.trailingTriggerPct}/${config.exit.trailingDropPct}%` : ""),
+      tpslLine(s) +
+        (config.exit.trailingEnabled ? `\n  trailing : ${config.exit.trailingTriggerPct}% → drop ${config.exit.trailingDropPct}%` : ""),
       `  umur     : ${fmtAge(s.createdAt)}  ·  ${s.limitOrder ? "<code>" + String(s.limitOrder).slice(0, 8) + "…</code>" : "-"}`,
     ].join("\n");
   });
@@ -550,8 +563,9 @@ async function handleCallback(cb) {
       const r = await runManagementCycle();
       const lines = (r.reports || []).map((x) => {
         if (x.error) return `• #${x.id}: ${x.error}`;
-        const fill = x.filledPct != null ? ` | filled ${x.filledPct}%` : "";
-        return `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${fill}${x.closed ? ` → CLOSED (${x.closed})` : ""}`;
+        const fill = x.filledPct != null ? ` | isi ${x.filledPct}%` : "";
+        const tp = x.takeProfitPct != null ? ` | TP +${x.takeProfitPct}% SL ${x.stopLossPct}%` : "";
+        return `• #${x.id} ${x.name}: PnL ${x.pnlPct}%${fill}${tp}${x.closed ? ` → CLOSED (${x.closed})` : ""}`;
       });
       return editOrSend(chatId, msgId, `📉 <b>Management</b> — ${r.orders ?? 0} order\n\n${lines.join("\n") || "(tidak ada)"}`, [
         [btn("🔄 Manage lagi", "act:manage"), btn("🛠️ Manage posisi", "act:manageList")],
