@@ -238,54 +238,40 @@ function fmtNum(v, d = 6) {
 }
 
 /**
- * Chart bin gaya Meteora: kolom vertikal, harga di kiri, bar per bin.
- *   ██  terisi penuh      ▓▓  sebagian      ░░  kosong
- *   ◀  posisi harga sekarang / bin aktif
- * Harga besar di ATAS (bin id besar = harga tinggi), matching tampilan web.
+ * Chart bin HORIZONTAL — 1 karakter = 1 bin selama muat (<=32 bin),
+ * kiri = harga BAWAH, kanan = harga ATAS. Maks 3 baris output.
+ *   █ penuh · ▓ sebagian · ░ kosong · ▼ posisi harga sekarang
  */
-function binChart(s, rows = 12) {
+function binChart(s, maxW = 32) {
   const bins = s.bins || [];
   if (!bins.length) return null;
 
-  const q = String(config.wallet.baseAsset || "SOL").toUpperCase();
-  const maxW = 14;
-
-  // pilih jendela: kalau bin > rows, tampilkan area sekitar bin aktif dulu,
-  // lalu ringkas sisanya jadi penanda di tepi.
-  let win = bins, skippedTop = 0, skippedBottom = 0;
-  if (bins.length > rows) {
-    const anchor = bins.findIndex((b) => b.binId === s.activeBinId);
-    const idx = anchor >= 0 ? anchor : s.activeBinPos ?? Math.floor(bins.length / 2);
-    const start = Math.min(Math.max(0, idx - Math.floor(rows / 2)), bins.length - rows);
-    win = bins.slice(start, start + rows);
-    skippedBottom = start;
-    skippedTop = bins.length - (start + rows);
+  const step = Math.max(1, Math.ceil(bins.length / maxW));
+  const cells = [];
+  for (let i = 0; i < bins.length; i += step) {
+    const slice = bins.slice(i, i + step);
+    const avg = slice.reduce((a, b) => a + b.filledPct, 0) / slice.length;
+    cells.push(avg >= 99 ? "█" : avg > 0 ? "▓" : "░");
   }
 
-  // urutan tampil: harga tinggi di atas → binId menurun
-  const view = [...win].reverse();
-  const lines = [];
+  const bar = cells.join("");
+  const inside = !s.priceAboveRange && !s.priceBelowRange;
+  const idx = Math.min(cells.length - 1, Math.max(0, Math.floor((s.activeBinPos ?? 0) / step)));
 
-  for (const b of view) {
-    const w = b.filledPct >= 100 ? maxW : b.filledPct > 0 ? Math.max(1, Math.round((b.filledPct / 100) * maxW)) : 0;
-    const glyph = b.filledPct >= 100 ? "█" : b.filledPct > 0 ? "▓" : "░";
-    const bar = (w ? glyph.repeat(w) : "░").padEnd(maxW, "░");
-    const mark = b.isActive ? "◀" : " ";
-    lines.push(`${fmtNum(b.price).padEnd(11)} ${bar}${mark}`);
-  }
+  const rows = [bar];
+  if (inside) rows.push(" ".repeat(idx) + "▼");
 
-  const head = [];
-  if (skippedTop > 0) head.push(`        ⋮ ${skippedTop} bin di atas`);
-  if (s.priceAboveRange) head.push(`        ▲ harga di ATAS range (belum masuk)`);
-  if (s.priceBelowRange) head.push(`        ▼ harga di BAWAH range (sudah lewat)`);
+  const empty = bins.length - (s.binsFilled || 0) - (s.binsPartial || 0);
+  const arrow = inside
+    ? "▼ harga"
+    : s.priceAboveRange
+      ? "▲ harga DI ATAS range (belum kena)"
+      : "▼ harga DI BAWAH range (sudah lewat)";
 
-  const foot = [];
-  if (skippedBottom > 0) foot.push(`        ⋮ ${skippedBottom} bin di bawah`);
-
-  const summary = `        ${s.binsFilled || 0} penuh · ${s.binsPartial || 0} sebagian · ` +
-    `${bins.length - (s.binsFilled || 0) - (s.binsPartial || 0)} kosong · ${bins.length} bin`;
-
-  return "\n" + [...head, ...lines, ...foot, summary].map((l) => "  " + l).join("\n");
+  return `\n  <code>${rows.join("\n  ")}</code>\n  `
+    + `← bawah ${fmtNum(s.rangeLow)}\n  `
+    + `→ atas  ${fmtNum(s.rangeHigh)}  (${arrow})\n  `
+    + `${s.binsFilled || 0} penuh · ${s.binsPartial || 0} sebagian · ${empty} kosong (${bins.length} bin)`;
 }
 
 /** Baris TP/SL dengan harga trigger (kalau sudah bisa dihitung). */
@@ -335,8 +321,7 @@ export async function manageOrderText(id) {
     `${side} · ${STRAT_LABEL[s.strategy] || s.strategy} · modal ${s.depositAmount} ${q}`,
     `PnL: ${(s.pnlPct ?? 0) >= 0 ? "🟢" : "🔴"} ${s.pnlPct ?? 0}% (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)`,
     s.filledPct != null ? `Terisi: ${s.filledPct}%` : null,
-    `Range: ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)} · harga ${fmtNum(s.priceNow)}`,
-    binChart(s) ? `<b>Chart bin</b>` + binChart(s) : null,
+    `<b>Chart bin</b> · harga ${fmtNum(s.priceNow)}` + binChart(s),
     tpslLine(s).replace(/^  /, "").replace(`\n  trigger  :`, `\nTrigger   :`),
     ``,
     `<i>Close = batalkan limit order. Close+Swap = tutup lalu jual sisa token ke ${q}.</i>`,
@@ -381,7 +366,7 @@ async function manageListView(chatId, msgId) {
   return editOrSend(chatId, msgId, m.text, m.keyboard);
 }
 
-async function ordersText() {
+export async function ordersText() {
   const ov = getOverview();
   const q = String(config.wallet.baseAsset || "SOL").toUpperCase();
   const head = `📂 <b>Posisi</b> — ${ov.open}/${ov.max} slot` +
@@ -407,7 +392,6 @@ async function ordersText() {
       `#${s.id} <b>${s.name}</b>  ·  ${side} · ${STRAT_LABEL[s.strategy] || s.strategy}`,
       `  modal    : ${s.depositAmount} ${s.quote}`,
       `  PnL      : ${pnlEmoji} ${s.pnlPct ?? 0}%  (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)` + fillBar,
-      `  range    : ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)}  (${s.binsPlaced || 0} bin)`,
       binChart(s) ? `  chart    :` + binChart(s) : null,
       `  harga    : ${fmtNum(s.priceNow)}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
       `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  active bin ${s.activeBinId ?? "-"}`,
