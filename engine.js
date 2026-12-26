@@ -553,22 +553,6 @@ export async function orderSnapshot(order) {
 
     out.priceNow = humanPrice(price, pool.tokenX.mint.decimals, pool.tokenY.mint.decimals);
 
-    const ids = (order.binIds || []).map(Number).filter(Number.isFinite);
-    if (ids.length) {
-      const offs = ids.map((id) => (order.relativeBins === false ? id : id));
-      const lo = Math.min(...offs), hi = Math.max(...offs);
-      const priceOf = (off) => humanPrice(
-        getPriceOfBinByBinId(activeBin.binId + off, binStep).toString(),
-        pool.tokenX.mint.decimals,
-        pool.tokenY.mint.decimals,
-      );
-      // bin negatif = di bawah harga → harga lebih rendah
-      out.rangeLow = offs.length ? Math.min(priceOf(lo), priceOf(hi)) : null;
-      out.rangeHigh = offs.length ? Math.max(priceOf(lo), priceOf(hi)) : null;
-      const nearest = offs.reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a), offs[0]);
-      if (out.priceNow > 0) out.distancePct = Number((((priceOf(nearest) - out.priceNow) / out.priceNow) * 100).toFixed(3));
-    }
-
     if (order.mode === "native") {
       const st = await settlementOfNative(order).catch(() => null);
       if (st) { out.pnlPct = st.returnedPct; out.filledPct = st.filledPct; out.settlement = st; }
@@ -605,6 +589,23 @@ export async function orderSnapshot(order) {
       // harga di atas range = belum masuk (BID belum kena); di bawah = sudah lewat
       out.priceAboveRange = bd.length ? act > bd[bd.length - 1].binId : null;
       out.priceBelowRange = bd.length ? act < bd[0].binId : null;
+
+      // Range HARUS dari harga bin ABSOLUT (bd sudah berisi harga per bin).
+      // order.binIds disimpan relatif terhadap active bin SAAT DEPLOY, dan
+      // active bin bergeser seiring harga — memakai activeBin.binId + offset
+      // membuat label atas/bawah meleset beberapa bin.
+      const absPrices = bd.map((b) => b.price).filter((x) => Number.isFinite(x) && x > 0);
+      if (absPrices.length) {
+        out.rangeLow = Math.min(...absPrices);
+        out.rangeHigh = Math.max(...absPrices);
+        const nearest = bd.reduce(
+          (best, b) => (Math.abs(b.binId - act) < Math.abs(best.binId - act) ? b : best),
+          bd[0],
+        );
+        if (out.priceNow > 0 && Number.isFinite(nearest?.price)) {
+          out.distancePct = Number((((nearest.price - out.priceNow) / out.priceNow) * 100).toFixed(3));
+        }
+      }
 
       // Harga acuan TP/SL: hanya bagian yang SUDAH terisi yang ikut bergerak.
       // Modal yang belum terpakai tetap utuh sebagai quote, jadi TP/SL butuh

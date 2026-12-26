@@ -238,11 +238,11 @@ function fmtNum(v, d = 6) {
 }
 
 /**
- * Chart bin HORIZONTAL — 1 karakter = 1 bin selama muat (<=32 bin),
- * kiri = harga BAWAH, kanan = harga ATAS. Maks 3 baris output.
- *   █ penuh · ▓ sebagian · ░ kosong · ▼ posisi harga sekarang
+ * Chart bin horizontal, ringkas (maks 4 baris).
+ *   █ penuh · ▓ sebagian · ░ kosong · ▼ posisi harga
+ * Kiri = harga bawah, kanan = harga atas.
  */
-function binChart(s, maxW = 32) {
+function binChart(s, maxW = 28) {
   const bins = s.bins || [];
   if (!bins.length) return null;
 
@@ -254,24 +254,14 @@ function binChart(s, maxW = 32) {
     cells.push(avg >= 99 ? "█" : avg > 0 ? "▓" : "░");
   }
 
-  const bar = cells.join("");
   const inside = !s.priceAboveRange && !s.priceBelowRange;
   const idx = Math.min(cells.length - 1, Math.max(0, Math.floor((s.activeBinPos ?? 0) / step)));
 
-  const rows = [bar];
-  if (inside) rows.push(" ".repeat(idx) + "▼");
-
-  const empty = bins.length - (s.binsFilled || 0) - (s.binsPartial || 0);
-  const arrow = inside
-    ? "▼ harga"
-    : s.priceAboveRange
-      ? "▲ harga DI ATAS range (belum kena)"
-      : "▼ harga DI BAWAH range (sudah lewat)";
-
-  return `\n  <code>${rows.join("\n  ")}</code>\n  `
-    + `← bawah ${fmtNum(s.rangeLow)}\n  `
-    + `→ atas  ${fmtNum(s.rangeHigh)}  (${arrow})\n  `
-    + `${s.binsFilled || 0} penuh · ${s.binsPartial || 0} sebagian · ${empty} kosong (${bins.length} bin)`;
+  const out = [`  <code>${cells.join("")}</code>`];
+  if (inside) out.push(`  <code>${" ".repeat(idx)}▼</code>`);
+  out.push(`  ${fmtNum(s.rangeLow)} → ${fmtNum(s.rangeHigh)}`);
+  out.push(`  harga ${fmtNum(s.priceNow)} ${inside ? "" : s.priceAboveRange ? "▲ di atas range" : "▼ di bawah range"} · ${s.binsFilled || 0}/${bins.length} bin terisi`);
+  return "\n" + out.join("\n");
 }
 
 /** Baris TP/SL dengan harga trigger (kalau sudah bisa dihitung). */
