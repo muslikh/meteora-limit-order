@@ -4,7 +4,7 @@ import cron from "node-cron";
 import { config, activeQuote, activeAmount } from "./config.js";
 import { log } from "./logger.js";
 import { startTelegram } from "./telegram.js";
-import { runScreeningCycle, runManagementCycle } from "./engine.js";
+import { runScreeningCycle, runManagementCycle, notifyNoOpenPosition } from "./engine.js";
 import { getGuard } from "./tools/liveguard.js";
 
 // FIX: sumber kebenaran mode = config.ui.dryRun (persisted di user-config.json),
@@ -48,7 +48,9 @@ cron.schedule(`*/${mgmt} * * * *`, async () => {
   try {
     const r = await runManagementCycle();
     if (!r.skipped) log("cron", `management: ${r.orders} order`);
+    await notifyNoOpenPosition().catch(() => {});
   } catch (e) { log("cron_error", `management: ${e.message}`); }
 });
 
 log("startup", `Cron aktif — screening tiap ${scr}m, management tiap ${mgmt}m`);
+notifyNoOpenPosition().catch(() => {});

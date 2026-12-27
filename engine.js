@@ -1,6 +1,8 @@
 // Orkestrasi bot limit order: screening → supertrend → range → deploy → monitor → exit.
 
 import { config, activeQuote, activeAmount } from "./config.js";
+import fs from "fs";
+import { repoPath } from "./repo-root.js";
 import { log } from "./logger.js";
 import { screenPools } from "./tools/screening.js";
 import { getSupertrend, normalizeTimeframe, TIMEFRAMES, checkUntouchedSupertrend } from "./tools/indicators.js";
@@ -749,6 +751,53 @@ const qSym = String(order.quoteMint || "").toLowerCase() === String(pool.tokenY.
 }
 
 /** Monitor order aktif: hitung PnL kasar, cek TP/SL/trailing. */
+
+
+const NOTIFY_STATE_PATH = repoPath("notify-state.json");
+
+/**
+ * Notifikasi saat TIDAK ADA posisi terbuka (slot kosong).
+ * Edge-triggered: kirim SEKALI saat transisi ada -> kosong (atau saat boot
+ * dalam kondisi kosong), lalu reset penanda begitu ada posisi baru.
+ * Mencegah spam tiap 5 menit dari cron management.
+ */
+export async function notifyNoOpenPosition({ force = false } = {}) {
+  try {
+    const { activeOrders } = await import("./state.js");
+    const open = activeOrders();
+    let st = {};
+    try { st = JSON.parse(fs.readFileSync(NOTIFY_STATE_PATH, "utf8")); } catch { st = {}; }
+
+    if (open.length > 0) {
+      if (st.noOpenNotifiedAt) {
+        st.noOpenNotifiedAt = null;
+        fs.writeFileSync(NOTIFY_STATE_PATH, JSON.stringify(st, null, 2));
+      }
+      return { sent: false, reason: "has-open" };
+    }
+    if (!force && st.noOpenNotifiedAt) return { sent: false, reason: "already-notified" };
+
+    const { sendMessage } = await import("./telegram.js");
+    const quote = String(config.wallet.baseAsset || "SOL").toUpperCase();
+    const text = [
+      `📂 <b>Belum ada posisi terbuka</b>`,
+      ``,
+      `Slot: 0/${config.order.maxOrders} · modal ${activeAmount()} ${quote} per order`,
+      `Screening aktif cari pair ${(config.screening.quoteAssets || [quote]).join("/")} volume rame yang belum sentuh Supertrend (${config.supertrend.untouchedCandles} candle, ${normalizeTimeframe(config.supertrend.timeframe)}).`,
+      ``,
+      `Notifikasi ini hanya dikirim sekali sampai ada posisi baru.`,
+    ].join("\n");
+    await sendMessage(text);
+    st.noOpenNotifiedAt = new Date().toISOString();
+    fs.writeFileSync(NOTIFY_STATE_PATH, JSON.stringify(st, null, 2));
+    log("notify", "posisi kosong — notifikasi dikirim");
+    return { sent: true };
+  } catch (e) {
+    log("notify_error", `gagal notifikasi posisi kosong: ${e.message}`);
+    return { sent: false, reason: e.message };
+  }
+}
+
 export async function runManagementCycle() {
   if (!config.schedule.autoTradingEnabled) return { skipped: true };
   const orders = activeOrders();
