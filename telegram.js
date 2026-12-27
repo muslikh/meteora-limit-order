@@ -1,6 +1,6 @@
 // Telegram bot: polling + menu tombol (tanpa dependency).
 import fs from "fs";
-import { config, MIN_MCAP_FLOOR } from "./config.js";
+import { config, MIN_MCAP_FLOOR, activeQuote, activeAmount } from "./config.js";
 import { log } from "./logger.js";
 import { getOverview, runScreeningCycle, runManagementCycle, deployForPool, orderSnapshot, binWeights, closeOrderManual, setOrderTPSL } from "./engine.js";
 import { preflight, armLive, disarmLive, halt, getGuard, liveExposure } from "./tools/liveguard.js";
@@ -81,7 +81,9 @@ const KEYS = {
   minTokenAgeHours: ["screening", "minTokenAgeHours"],
   maxTokenAgeHours: ["screening", "maxTokenAgeHours"],
   enrichLimit: ["screening", "enrichLimit"],
+  baseAsset: ["wallet", "baseAsset"],
   orderAmountSol: ["order", "amountSol"],
+  orderAmountUsdc: ["order", "amountUsdc"],
   minBins: ["order", "minBins"],
   maxBins: ["order", "maxBins"],
   maxOrders: ["order", "maxOrders"],
@@ -188,7 +190,16 @@ function renderMenu(page = "main") {
     rows.push([inputBtn("supertrendTouchTolerancePct", "Toleransi sentuh (%)", 2)]);
     rows.push([btn("⬅️ Main", "cfg:page:main"), btn("🔄 Refresh", "cfg:page:indicators")]);
   } else if (page === "order") {
-    rows.push([inputBtn("orderAmountSol", "Amount (SOL)", 3), inputBtn("maxOrders", "Max posisi")]);
+    rows.push([
+      btn(`${activeQuote() === "SOL" ? "✅ " : ""}SOL`, "cfg:set:baseAsset:SOL"),
+      btn(`${activeQuote() === "USDC" ? "✅ " : ""}USDC`, "cfg:set:baseAsset:USDC"),
+    ]);
+    rows.push([
+      activeQuote() === "USDC"
+        ? inputBtn("orderAmountUsdc", "Modal (USDC)", 2)
+        : inputBtn("orderAmountSol", "Modal (SOL)", 3),
+      inputBtn("maxOrders", "Max posisi"),
+    ]);
     rows.push([inputBtn("minBins", "Min bins"), inputBtn("maxBins", "Max bins")]);
     rows.push([inputBtn("orderCooldownMinutes", "Cooldown (m)")]);
     rows.push([
@@ -223,7 +234,7 @@ function renderMenu(page = "main") {
     `TF: ${config.supertrend.timeframe} | Arah: ${config.supertrend.direction} | spread ${config.supertrend.spreadPct}% | ` +
     `bin ${config.order.minBins}–${config.order.maxBins}\n` +
     `MCap $${config.screening.minMcap}–${config.screening.maxMcap ?? "∞"} | TVL $${config.screening.minTvl} | vol $${config.screening.minVolume}\n` +
-    `Order ${config.order.amountSol} SOL × ${config.order.maxOrders} | TP ${config.exit.takeProfitPct}% / SL ${config.exit.stopLossPct}%\n` +
+    `Order ${activeAmount()} ${activeQuote()} × ${config.order.maxOrders} | TP ${config.exit.takeProfitPct}% / SL ${config.exit.stopLossPct}%\n` +
     `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"}\n` +
     `Mode ${config.order.mode}/${STRAT_LABEL[config.order.strategyType] || config.order.strategyType} | <b>${config.ui.dryRun ? "🔴 DRY RUN" : "🟢 LIVE"}</b>`;
   return { text: header, keyboard: rows };
@@ -451,7 +462,7 @@ async function handleCallback(cb) {
         `Mode: <b>${config.ui.dryRun ? "DRY RUN" : "LIVE"}</b>${g.haltedReason ? ` (HALT: ${g.haltedReason})` : ""}`,
         `Wallet: <code>${liveWallet}</code>`,
         `TF: ${config.supertrend.timeframe} | arah ${config.supertrend.direction}`,
-        `Order: ${config.order.amountSol} ${config.wallet.baseAsset} × ${config.order.maxOrders} | mode ${config.order.mode}`,
+        `Order: ${activeAmount()} ${activeQuote()} × ${config.order.maxOrders} | mode ${config.order.mode}`,
         `Exposure: ${used.toFixed(3)}/${cap} ${config.wallet.baseAsset}`,
         `Open: ${open.length}/${config.order.maxOrders}`,
         `Cooldown: ${cdLeft > 0 ? `${cdLeft}s lagi` : "siap"}`,
@@ -476,7 +487,7 @@ async function handleCallback(cb) {
         );
       }
       return sendMessage(
-        `⚠️ <b>Aktifkan LIVE?</b>\n\n${lines}\n\nWallet <code>${pf.wallet}</code>\nOrder ${config.order.amountSol} ${config.wallet.baseAsset} × ${config.order.maxOrders} | max exposure ${config.risk.maxDeployTotal}`,
+        `⚠️ <b>Aktifkan LIVE?</b>\n\n${lines}\n\nWallet <code>${pf.wallet}</code>\nOrder ${activeAmount()} ${activeQuote()} × ${config.order.maxOrders} | max exposure ${config.risk.maxDeployTotal}`,
         [[btn("✅ Ya, LIVE", "act:liveConfirm")], [btn("❌ Batal", "cfg:page:order")]]
       );
     }
@@ -492,7 +503,7 @@ async function handleCallback(cb) {
       persist();
       log("mode", `LIVE diaktifkan dari Telegram (${pf.wallet})`);
       return sendMessage(
-        `🟢 <b>LIVE aktif</b>\nTx akan dikirim on-chain.\n\nWallet <code>${pf.wallet}</code>\nTF ${config.supertrend.timeframe} | ${config.order.amountSol} ${config.wallet.baseAsset} × ${config.order.maxOrders} | mode ${config.order.mode}\nExposure cap ${config.risk.maxDeployTotal} | cooldown ${config.order.cooldownMinutes}m`,
+        `🟢 <b>LIVE aktif</b>\nTx akan dikirim on-chain.\n\nWallet <code>${pf.wallet}</code>\nTF ${config.supertrend.timeframe} | ${activeAmount()} ${activeQuote()} × ${config.order.maxOrders} | mode ${config.order.mode}\nExposure cap ${config.risk.maxDeployTotal} | cooldown ${config.order.cooldownMinutes}m`,
         [[btn("🏠 Menu", "cfg:page:main")]]
       );
     }
@@ -523,7 +534,7 @@ async function handleCallback(cb) {
       return editOrSend(chatId, msgId,
         `📊 <b>Distribusi bin</b> — ${STRAT_LABEL[config.order.strategyType] || config.order.strategyType}\n\n` +
         `<i>${desc}</i>\n\n<code>${table}</code>\n\n` +
-        `Order ${config.order.amountSol} SOL dibagi ${n} bin (mode ${config.order.mode}).\n` +
+        `Order ${activeAmount()} ${activeQuote()} dibagi ${n} bin (mode ${config.order.mode}).\n` +
         `Bin 1 = paling dekat harga sekarang.`,
         [
           [btn("Bid-Ask", "cfg:set:orderStrategy:bid_ask"), btn("Spot", "cfg:set:orderStrategy:spot"), btn("Curve", "cfg:set:orderStrategy:curve")],

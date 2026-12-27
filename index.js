@@ -1,7 +1,7 @@
 // Entry point bot limit order Meteora.
 import "./envcrypt.js";
 import cron from "node-cron";
-import { config } from "./config.js";
+import { config, activeQuote, activeAmount } from "./config.js";
 import { log } from "./logger.js";
 import { startTelegram } from "./telegram.js";
 import { runScreeningCycle, runManagementCycle } from "./engine.js";
@@ -30,7 +30,7 @@ if (!config.ui.dryRun && config.ui.requireArmForLive) {
 log("startup", `Meteora Limit Order bot mulai — ${config.ui.dryRun ? "DRY RUN" : "LIVE"}`);
 if (config.ui.dryRun) log("startup", "DRY RUN aktif — semua tx DITOLAK di sendAndConfirm");
 else log("startup", "LIVE — tx akan dikirim on-chain (guard exposure/cooldown aktif)");
-log("startup", `TF ${config.supertrend.timeframe} | arah ${config.supertrend.direction} | spread ${config.supertrend.spreadPct}% | order ${config.order.amountSol} SOL | max ${config.order.maxOrders}`);
+log("startup", `TF ${config.supertrend.timeframe} | arah ${config.supertrend.direction} | spread ${config.supertrend.spreadPct}% | order ${activeAmount()} ${activeQuote()} | max ${config.order.maxOrders}`);
 
 startTelegram();
 

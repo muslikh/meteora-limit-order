@@ -5,7 +5,7 @@
 
 import fs from "fs";
 import { log } from "../logger.js";
-import { config } from "../config.js";
+import { config, activeQuote, activeAmount } from "../config.js";
 import { repoPath } from "../repo-root.js";
 
 const GUARD_FILE = repoPath("live-guard.json");
@@ -33,7 +33,7 @@ export function getGuard() {
 
 /** Total exposure LIVE saat ini (sum amount order yang masih terbuka). */
 export function liveExposure(openOrders = []) {
-  return openOrders.reduce((a, o) => a + Number(o.amountBase || config.order.amountSol || 0), 0);
+  return openOrders.reduce((a, o) => a + Number(o.amountBase || activeAmount() || 0), 0);
 }
 
 /**
@@ -78,7 +78,7 @@ export async function preflight({ poolAddress = null, amountBase = null } = {}) 
   }
 
   // 4) quote asset cukup untuk 1 order
-  const amount = Number(amountBase ?? config.order.amountSol ?? 0);
+  const amount = Number(amountBase ?? activeAmount() ?? 0);
   const quote = String(config.wallet.baseAsset || "SOL").toUpperCase();
   if (quote === "SOL") {
     push("saldo_order", solBal >= amount + gas, `perlu ${(amount + gas).toFixed(4)} SOL, punya ${solBal.toFixed(6)}`);

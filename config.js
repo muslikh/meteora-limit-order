@@ -70,7 +70,8 @@ export const config = {
   },
 
   order: {
-    amountSol: num(u.orderAmountSol ?? u.deployAmountSol, 0.1), // ukuran order (base asset)
+    amountSol: num(u.orderAmountSol ?? u.deployAmountSol, 0.05), // modal saat quote = SOL
+    amountUsdc: num(u.orderAmountUsdc, 10),                       // modal saat quote = USDC
     binsAbove: num(u.orderBinsAbove, 0), // limit BUY: 0 bins di atas harga
     minBins: num(u.orderMinBins, 1),
     maxBins: num(u.orderMaxBins, 69),
@@ -121,5 +122,21 @@ export const config = {
     requireArmForLive: bool(u.requireArmForLive, true),
   },
 };
+
+/** Mata uang quote aktif: SOL atau USDC. */
+export function activeQuote() {
+  return String(config.wallet.baseAsset || "SOL").toUpperCase() === "USDC" ? "USDC" : "SOL";
+}
+
+/** Modal order sesuai quote aktif (SOL vs USDC punya setting terpisah). */
+export function activeAmount() {
+  return activeQuote() === "USDC" ? Number(config.order.amountUsdc) : Number(config.order.amountSol);
+}
+
+/** Ganti quote aktif; dipanggil menu Telegram. */
+export function setActiveQuote(quote) {
+  config.wallet.baseAsset = String(quote).toUpperCase() === "USDC" ? "USDC" : "SOL";
+  return config.wallet.baseAsset;
+}
 
 export default config;

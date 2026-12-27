@@ -1,6 +1,6 @@
 // Orkestrasi bot limit order: screening → supertrend → range → deploy → monitor → exit.
 
-import { config } from "./config.js";
+import { config, activeQuote, activeAmount } from "./config.js";
 import { log } from "./logger.js";
 import { screenPools } from "./tools/screening.js";
 import { getSupertrend, normalizeTimeframe, TIMEFRAMES, checkUntouchedSupertrend } from "./tools/indicators.js";
@@ -335,11 +335,11 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
       // auto deploy — limit order NATIVE (mode=single-sided LP kalau config.order.mode = "lp")
       if (!config.ui.dryRun) {
-        await assertDeployFundsSafe(c, ev, config.order.amountSol);
-        await assertLiveGuards(c, config.order.amountSol);
+        await assertDeployFundsSafe(c, ev, activeAmount());
+        await assertLiveGuards(c, activeAmount());
       }
-      const res = await deployOrder({ poolAddress: c.pool, candidate: c, ev, amountBase: config.order.amountSol });
-      if (!config.ui.dryRun) recordDeploy(config.order.amountSol);
+      const res = await deployOrder({ poolAddress: c.pool, candidate: c, ev, amountBase: activeAmount() });
+      if (!config.ui.dryRun) recordDeploy(activeAmount());
       addOrder({
         ...res,
         name: c.name, mint,
@@ -805,11 +805,11 @@ export async function deployForPool(pool, { amount = null } = {}) {
 
   const ev = { range, price: ind.price, supertrend: ind.supertrend.value, timeframe: tf, direction: ind.supertrend.direction };
   if (!config.ui.dryRun) {
-    await assertDeployFundsSafe(pool, ev, amount ?? config.order.amountSol);
-    await assertLiveGuards(pool, amount ?? config.order.amountSol);
+    await assertDeployFundsSafe(pool, ev, amount ?? activeAmount());
+    await assertLiveGuards(pool, amount ?? activeAmount());
   }
-  const res = await deployOrder({ poolAddress: address, candidate: pool, ev, amountBase: amount ?? config.order.amountSol });
-  if (!config.ui.dryRun) recordDeploy(amount ?? config.order.amountSol);
+  const res = await deployOrder({ poolAddress: address, candidate: pool, ev, amountBase: amount ?? activeAmount() });
+  if (!config.ui.dryRun) recordDeploy(amount ?? activeAmount());
   const rec = addOrder({
     ...res, name, mint: mintToUse, supertrend: ind.supertrend.value, timeframe: tf,
     entryPrice: ind.price, takeProfitPct: config.exit.takeProfitPct,
