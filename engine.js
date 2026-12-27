@@ -413,7 +413,10 @@ export async function settlementOfNative(order) {
 
   const { pool, price } = await loadPool(poolAddress);
   const X = pool.tokenX.mint, Y = pool.tokenY.mint;
-  const qMint = String(order.quoteMint || "");
+  let qMint = String(order.quoteMint || "");
+  if (!qMint) {
+    qMint = String(dY > 0 && !(dX > 0) ? Y.address : dX > 0 && !(dY > 0) ? X.address : Y.address);
+  }
   // harga human = quote per base (sudah dikoreksi desimal X vs Y)
   const priceXY = humanPrice(price, X.decimals, Y.decimals);
   if (!priceXY) return null;
@@ -500,7 +503,11 @@ async function swapBaseTokenToQuote(order) {
   const { pool } = await loadPool(order.pool);
 
   const quoteSym = String(config.wallet.baseAsset || "SOL").toUpperCase();
-  const quoteAddr = String(order.quoteMint || QUOTE_MINT[quoteSym] || QUOTE_MINT.SOL);
+// Quote HARUS dari order (bisa USDC walau config sekarang SOL), bukan config global.
+  const qMintOrder = String(order.quoteMint || "");
+  const fallbackQuote = String(QUOTE_MINT[quoteSym] || QUOTE_MINT.SOL);
+  const quoteAddr = qMintOrder || fallbackQuote;
+  const quoteLabel = qMintOrder === QUOTE_MINT.USDC ? "USDC" : qMintOrder === QUOTE_MINT.SOL ? "SOL" : quoteSym;
   const baseMint = String(order.baseMint || (String(pool.tokenX.mint.address) === quoteAddr ? pool.tokenY.mint.address : pool.tokenX.mint.address));
   if (baseMint === quoteAddr) throw new Error("token base sama dengan quote — tidak perlu swap");
 
@@ -524,7 +531,7 @@ async function swapBaseTokenToQuote(order) {
     throw new Error("saldo token base 0 setelah close — tidak ada yang bisa di-swap (mungkin order belum terisi sama sekali)");
   }
 
-  log("swap", `order #${order.id}: jual ${raw} raw token base ${baseMint.slice(0, 8)} → ${quoteSym}`);
+  log("swap", `order #${order.id}: jual ${raw} raw token base ${baseMint.slice(0, 8)} → ${quoteLabel}`);
   return executeSwap({ inputMint: baseMint, outputMint: quoteAddr, amountRaw: raw });
 }
 
@@ -640,6 +647,7 @@ export async function orderSnapshot(order) {
     binStep: null, activeBinId: null, priceNow: null,
     rangeLow: null, rangeHigh: null, distancePct: null,
     filledPct: null, pnlPct: null, binsPlaced: order.binIds?.length ?? null,
+    pnlQuote: null, pnlQuoteUnit: "SOL",
     takeProfitPct: order.takeProfitPct != null ? Number(order.takeProfitPct) : Number(config.exit.takeProfitPct),
     stopLossPct: order.stopLossPct != null ? Number(order.stopLossPct) : Number(config.exit.stopLossPct),
     binsBelow: order.binsBelow, binsAbove: order.binsAbove, error: null,
@@ -656,6 +664,13 @@ export async function orderSnapshot(order) {
     if (order.mode === "native") {
       const st = await settlementOfNative(order).catch(() => null);
       if (st) { out.pnlPct = st.returnedPct; out.filledPct = st.filledPct; out.settlement = st; }
+      // PnL dalam satuan quote (SOL/USDC) dari settlement on-chain
+        const pnlQuote = st && Number.isFinite(st.valueQuote)
+          ? Number((st.valueQuote - st.depositQuote).toFixed(6))
+          : (s.pnlPct != null ? Number((s.depositAmount * s.pnlPct / 100).toFixed(6)) : null);
+        out.pnlQuote = pnlQuote;
+const qSym = String(order.quoteMint || "").toLowerCase() === String(pool.tokenY.mint.address).toLowerCase() ? "USDC" : "SOL";
+        out.pnlQuoteUnit = String(order.quoteUnit || qSym).toUpperCase();
 
       // Peta per bin untuk bar visual: mana yang sudah terisi, mana yang belum.
       // Sumbernya limitOrderBinData on-chain (bukan estimasi).

@@ -174,6 +174,7 @@ function renderMenu(page = "main") {
     rows.push([inputBtn("minVolume", "Min Volume $")]);
     rows.push([inputBtn("minHolders", "Min Holders"), inputBtn("minTokenAgeHours", "Min Age (h)")]);
     rows.push([inputBtn("maxTokenAgeHours", "Max Age (h)"), inputBtn("enrichLimit", "Screening limit")]);
+rows.push([btn(`Quote pair: ${(config.screening.quoteAssets || []).join("/")}`, "cfg:toggleQuoteAssets")]);
     rows.push([btn("⬅️ Main", "cfg:page:main"), btn("🔄 Refresh", "cfg:page:screening")]);
   } else if (page === "indicators") {
     rows.push([
@@ -394,6 +395,7 @@ export async function ordersText() {
       `#${s.id} <b>${s.name}</b>  ·  ${side} · ${stratName(s.strategy)}`,
       `  modal    : ${s.depositAmount} ${s.quote}`,
       `  PnL      : ${pnlEmoji} ${s.pnlPct ?? 0}%  (peak ${Number(s.highestPnlPct || 0).toFixed(2)}%)` + fillBar,
+s.pnlQuote != null ? `  PnL SOL  : ${s.pnlQuote >= 0 ? "+" : ""}${s.pnlQuote.toFixed(6)} SOL` : null,
       binChart(s) ? `  chart    :` + binChart(s) : null,
       `  ST       : ${fmtNum(s.supertrend)} (${s.timeframe || "-"})  ·  bin ${s.activeBinId ?? "-"}  ·  jarak ${s.distancePct == null ? "-" : s.distancePct + "%"}`,
       tpslLine(s) +
@@ -619,6 +621,14 @@ async function handleCallback(cb) {
     return;
   }
 
+  if (action === "toggleQuoteAssets") {
+    const cur = (config.screening.quoteAssets || []).join("/");
+    config.screening.quoteAssets = cur === "SOL" ? ["SOL", "USDC"] : ["SOL"];
+    persist();
+    await answer(`Quote pair → ${config.screening.quoteAssets.join("/")}`);
+    const m = renderMenu("screening");
+    return tg("editMessageText", { chat_id: chatId, message_id: msgId, text: m.text, parse_mode: "HTML", reply_markup: { inline_keyboard: m.keyboard } }).catch(() => {});
+  }
   if (action === "page") {
     await answer();
     const m = renderMenu(parts[2] || "main");
