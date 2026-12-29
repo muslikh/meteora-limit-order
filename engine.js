@@ -472,7 +472,6 @@ export async function closeOrderManual(id, { swap = false, reason = "manual" } =
   if (o.closed) throw new Error(`order #${id} sudah ditutup`);
 
   const settlement = o.mode === "native" ? await settlementOfNative(o).catch(() => null) : null;
-  const pnlPct = settlement ? settlement.returnedPct : null;
 
   // 1) tutup posisi / limit order
   const res = o.mode === "native"
@@ -491,11 +490,40 @@ export async function closeOrderManual(id, { swap = false, reason = "manual" } =
     }
   }
 
+  // PnL REAL: kalau swap sukses, hitung dari quote yang benar2 kembali ke wallet
+  // (bandingkan dengan deposit). Kalau swap tidak diminta/tidak ada, pakai settlement MTM.
+  let pnlPct = null;
+  if (swapRes && Number(swapRes.outAmount) > 0 && Number(swapRes.inAmount) > 0) {
+    // outAmount/inAmount = raw quote; hitung rasio terhadap deposit (quote unit)
+    const dep = Number(o.depositAmount || 0);
+    const dec = Number(o.quoteDecimals || 9);
+    const outUi = Number(swapRes.outAmount) / (10 ** dec);
+    if (dep > 0 && outUi > 0) pnlPct = ((outUi - dep) / dep) * 100;
+  }
+  if (pnlPct == null) pnlPct = settlement ? settlement.returnedPct : null;
+
   const result = { txs: res.txs, pnlPct, settlement, swap: swapRes };
   closeOrder(o.id, reason, result);
   log("exit", `order #${o.id} ${o.name} ditutup manual${swapRes ? ` + swap ${swapRes.signature.slice(0, 12)}` : swapError ? ` (swap gagal: ${swapError})` : ""}`);
   await notifyClosed({ id: o.id, name: o.name, reason, pnlPct, txs: res.txs, swap: swapRes, error: swapError });
   return { closed: true, txs: res.txs, swap: swapRes, swapError, pnlPct, settlement };
+}
+
+/** Cari total saldo satu mint di semua token account milik wallet (bukan cuma ATA default). */
+async function walletBalanceForMint(conn, wallet, mint) {
+  const { PublicKey } = await import("@solana/web3.js");
+  const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
+  const ata = getAssociatedTokenAddressSync(new PublicKey(mint), wallet.publicKey);
+  try {
+    const b = await conn.getTokenAccountBalance(ata);
+    if (Number(b?.value?.amount || 0) > 0) return { ata, raw: b.value.amount, ui: b.value.uiAmount };
+  } catch { /* ATA belum ada */ }
+  const accs = await conn.getTokenAccountsByOwner(wallet.publicKey, { mint: new PublicKey(mint) }).catch(() => ({ value: [] }));
+  for (const a of accs.value) {
+    const b = await conn.getTokenAccountBalance(a.pubkey).catch(() => null);
+    if (b && Number(b.value?.amount || 0) > 0) return { ata: a.pubkey, raw: b.value.amount, ui: b.value.uiAmount };
+  }
+  return null;
 }
 
 /** Jual seluruh saldo token base milik pool ke quote (SOL/USDC) via Jupiter. */
@@ -515,23 +543,18 @@ async function swapBaseTokenToQuote(order) {
 
   const conn = getConnection();
   const wallet = getWallet();
-  const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
-  const { PublicKey } = await import("@solana/web3.js");
-
-  const ata = getAssociatedTokenAddressSync(new PublicKey(baseMint), wallet.publicKey);
-
-  // Saldo baru muncul SETELAH tx close terkonfirmasi. RPC bisa masih mengembalikan
-  // state lama, jadi baca ulang beberapa kali sebelum menyimpulkan "saldo 0".
-  let raw = "0";
-  for (let i = 0; i < 5; i++) {
-    const bal = await conn.getTokenAccountBalance(ata).catch(() => null);
-    raw = bal?.value?.amount || "0";
-    if (Number(raw) > 0) break;
-    if (i < 4) await new Promise((r) => setTimeout(r, 1500));
+  // Saldo base token bisa mendarat di ATA mana pun (tergantung SDK/token-2022), jadi
+  // scan SEMUA token account wallet, bukan cuma ATA default. Baca ulang beberapa kali
+  // karena saldo baru muncul SETELAH tx close terkonfirmasi (RPC mungkin masih state lama).
+  let found = null;
+  for (let i = 0; i < 5 && !found; i++) {
+    found = await walletBalanceForMint(conn, wallet, baseMint);
+    if (!found && i < 4) await new Promise((r) => setTimeout(r, 1500));
   }
-  if (!(Number(raw) > 0)) {
+  if (!found) {
     throw new Error("saldo token base 0 setelah close — tidak ada yang bisa di-swap (mungkin order belum terisi sama sekali)");
   }
+  const raw = found.raw;
 
   log("swap", `order #${order.id}: jual ${raw} raw token base ${baseMint.slice(0, 8)} → ${quoteLabel}`);
   return executeSwap({ inputMint: baseMint, outputMint: quoteAddr, amountRaw: raw });
