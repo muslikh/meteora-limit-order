@@ -371,9 +371,17 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
   // Bin yang sudah terisi penuh akan error "InvalidCancelLimitOrderParameters".
   const list = await getLimitOrdersNative(poolAddress, { fresh: true }).catch(() => []);
   const mine = list.find((x) => x.limitOrder === limitOrderAddress);
-  let binIds = (mine?.openBinIds || order?.openBinIds || order?.binIds || []).map((n) => Number(n));
+  // Cancel SEMUA bin yang masih berisi: unfilled (belum ke-swap) DAN filled
+  // (sudah ke-swap). Kalau cuma openBinIds, bin filled tertinggal →
+  // closeLimitOrderIfEmpty gagal terus → loop "masih listed" tiap 5 menit
+  // (bug RUSH-SOL: 3 bin filled 78-80 tidak pernah di-cancel 6 jam).
+  const filledBinIds = (mine?.limitOrderBinData || [])
+    .filter((b) => !b.empty && Number(b.swappedAmountX) + Number(b.swappedAmountY) > 0)
+    .map((b) => b.binId);
+  const unfilledBinIds = (mine?.openBinIds || order?.openBinIds || order?.binIds || []).map((n) => Number(n));
+  const binIds = [...new Set([...filledBinIds, ...unfilledBinIds])].map((n) => Number(n));
   if (binIds.length) {
-    log("exit", `cancel ${binIds.length} bin @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)}`);
+    log("exit", `cancel ${binIds.length} bin @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)} (filled ${filledBinIds.length} + unfilled ${unfilledBinIds.length})`);
     try {
       const c = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
       txs.push(c.tx);
@@ -388,6 +396,8 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
         log("exit", `cancel ${limitOrderAddress.slice(0, 8)} sebenarnya sudah masuk (expired tapi finalized)`);
       }
     }
+  } else {
+    log("exit", `tidak ada bin berisi di ${limitOrderAddress.slice(0, 8)} — langsung close`);
   }
   try {
     const cl = await closeLimitOrderNative({ poolAddress, limitOrderAddress });
@@ -924,7 +934,12 @@ export async function runManagementCycle() {
     } catch (e) {
       log("mgmt_error", `order #${o.id} ${o.name}: ${e.message}`);
       reports.push({ id: o.id, name: o.name, error: e.message });
-      await notifyClosed({ id: o.id, name: o.name, reason: "close-error", pnlPct: null, error: e.message });
+      const fails = Number(o.close_fail_count || 0) + 1;
+      await updateOrder(o.id, { close_fail_count: fails });
+      // Anti-spam: notif close-error cuma sekali per 3 kegagalan beruntun.
+      if (fails === 1 || fails % 3 === 0) {
+        await notifyClosed({ id: o.id, name: o.name, reason: `close-error x${fails}`, pnlPct: null, error: e.message });
+      }
     }
   }
   return { orders: orders.length, reports };
