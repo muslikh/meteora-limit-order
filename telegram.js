@@ -202,7 +202,7 @@ rows.push([btn(`Quote pair: ${(config.screening.quoteAssets || []).join("/")}`, 
       inputBtn("maxOrders", "Max posisi"),
     ]);
     rows.push([inputBtn("minBins", "Min bins"), inputBtn("maxBins", "Max bins")]);
-    rows.push([inputBtn("orderCooldownMinutes", "Cooldown (m)")]);
+    rows.push([inputBtn("orderCooldownMinutes", "Cooldown (m)"), btn(`Cooldown: ${Number(config.order.cooldownMinutes || 0) > 0 ? "on" : "off"}`, "cfg:toggleCooldown")]);
     rows.push([
       btn(`${config.order.strategyType === "bid_ask" ? "✅ " : ""}Bid-Ask`, "cfg:set:orderStrategy:bid_ask"),
       btn(`${config.order.strategyType === "spot" ? "✅ " : ""}Spot`, "cfg:set:orderStrategy:spot"),
@@ -239,6 +239,7 @@ rows.push([btn(`Quote pair: ${(config.screening.quoteAssets || []).join("/")}`, 
     `Auto deploy: ${config.schedule.autoDeploy ? "on" : "off"} | Trading: ${config.schedule.autoTradingEnabled ? "on" : "off"}\n` +
     `Mode ${config.order.mode}/${STRAT_LABEL[config.order.strategyType] || config.order.strategyType} | <b>${config.ui.dryRun ? "🔴 DRY RUN" : "🟢 LIVE"}</b>`;
   return { text: header, keyboard: rows };
+
 }
 
 function fmtNum(v, d = 6) {
@@ -621,6 +622,13 @@ async function handleCallback(cb) {
     return;
   }
 
+  if (action === "toggleCooldown") {
+    const cur = Number(config.order.cooldownMinutes || 0);
+    setVal("orderCooldownMinutes", cur > 0 ? 0 : 30);
+    await answer(`cooldown ${cur > 0 ? "off" : "on (30m)"}`);
+    const m = renderMenu("order");
+    return tg("editMessageText", { chat_id: chatId, message_id: msgId, text: m.text, parse_mode: "HTML", reply_markup: { inline_keyboard: m.keyboard } }).catch(() => {});
+  }
   if (action === "toggleQuoteAssets") {
     const cur = (config.screening.quoteAssets || []).join("/");
     config.screening.quoteAssets = cur === "SOL" ? ["SOL", "USDC"] : ["SOL"];

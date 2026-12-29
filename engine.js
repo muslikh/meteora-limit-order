@@ -261,7 +261,8 @@ export async function assertLiveGuards(candidate, amountBase) {
 
   const cdMs = Number(config.order.cooldownMinutes ?? 30) * 60_000;
   const since = Date.now() - Number(g.lastDeployAt || 0);
-  if (g.lastDeployAt && since < cdMs) {
+  // 0 menit = cooldown OFF (user bisa matikan dari menu Order)
+  if (cdMs > 0 && g.lastDeployAt && since < cdMs) {
     throw new Error(`cooldown ${Math.round((cdMs - since) / 1000)}s lagi`);
   }
 

@@ -108,7 +108,7 @@ export const config = {
     minBins: num(u.orderMinBins, 1),
     maxBins: num(u.orderMaxBins, 69),
     maxOrders: num(u.maxOrders, 3),
-    cooldownMinutes: num(u.orderCooldownMinutes, 30),
+    cooldownMinutes: num(u.orderCooldownMinutes, 30), // 0 = cooldown OFF
     slippagePct: num(u.orderSlippagePct, 1),
     strategyType: String(u.orderStrategy || "bid_ask").toLowerCase(), // bid_ask | spot
     // native = limit order DLMM asli (placeLimitOrder, bid/ask per bin)

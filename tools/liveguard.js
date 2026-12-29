@@ -109,9 +109,12 @@ export async function preflight({ poolAddress = null, amountBase = null } = {}) 
 
   // 7) cooldown deploy
   const g = loadGuard();
-  const cdMs = Number(config.order.cooldownMinutes ?? 30) * 60_000;
-  if (!g.lastDeployAt) {
-    push("cooldown", true, `belum pernah deploy (min ${Math.round(cdMs / 60000)}m antar order)`);
+  const cdMin = Number(config.order.cooldownMinutes ?? 30);
+  const cdMs = cdMin * 60_000;
+  if (cdMin <= 0) {
+    push("cooldown", true, "OFF");
+  } else if (!g.lastDeployAt) {
+    push("cooldown", true, `belum pernah deploy (min ${Math.round(cdMin)}m antar order)`);
   } else {
     const sinceLast = Date.now() - Number(g.lastDeployAt);
     const left = Math.max(0, Math.round((cdMs - sinceLast) / 1000));
