@@ -16,7 +16,7 @@ import { config } from "../config.js";
 import { getConnection, getWallet, loadPool, invalidatePool, applyPriorityFee } from "./dlmm.js";
 import { getPinnedConnection } from "./rpc-rotator.js";
 
-async function sendAndConfirm(tx, signers, label, { retries = 2 } = {}) {
+async function sendAndConfirm(tx, signers, label, { retries = 3 } = {}) {
   const conn = getPinnedConnection(process.env.RPC_URL);
   if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
   applyPriorityFee(tx);
@@ -24,8 +24,9 @@ async function sendAndConfirm(tx, signers, label, { retries = 2 } = {}) {
 
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
-    // blockhash SEGAR tiap percobaan — blockhash basi = "block height exceeded"
-    const bh = await conn.getLatestBlockhash("confirmed");
+    // blockhash FINALIZED: lastValidBlockHeight jauh lebih panjang,
+    // tx tidak expired sebelum sempat masuk block.
+    const bh = await conn.getLatestBlockhash("finalized");
     tx.recentBlockhash = bh.blockhash;
     // JANGAN set tx.signature — di web3.js v1 itu getter-only, assignment
     // melempar "Cannot set property signature which has only a getter" dan
@@ -35,7 +36,7 @@ async function sendAndConfirm(tx, signers, label, { retries = 2 } = {}) {
     const raw = tx.serialize();
     let sig;
     try {
-      sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 5 });
+      sig = await conn.sendRawTransaction(raw, { skipPreflight: attempt > 0, maxRetries: 10 });
     } catch (e) {
       // tx sudah pernah masuk tapi belum terkonfirmasi → jangan kirim ulang
       const m = String(e.message || "");
@@ -58,6 +59,14 @@ async function sendAndConfirm(tx, signers, label, { retries = 2 } = {}) {
       lastErr = e;
       const m = String(e.message || "");
       if (!/block height exceeded|expired|not confirmed|was not found/i.test(m)) throw e;
+      // expired ≠ gagal: tx bisa sudah confirmed tapi confirmTransaction
+      // baca blockhash basi. Cek status dulu — kalau sudah muncul di chain,
+      // anggap sukses, jangan kirim ulang (avoid double-spend / expired loop).
+      const st = await conn.getSignatureStatus(sig).catch(() => null);
+      if (st?.value?.confirmationStatus) {
+        log("tx", `${label || "tx"} terkonfirmasi walau expired (${st.value.confirmationStatus})`);
+        return sig;
+      }
       log("tx", `${label || "tx"} expired, ulangi dengan blockhash baru (${attempt + 1}/${retries})`);
       await new Promise((r) => setTimeout(r, 800));
     }
@@ -244,13 +253,24 @@ export async function closeLimitOrderNative({ poolAddress, limitOrderAddress }) 
     owner: wallet.publicKey,
     rentReceiver: wallet.publicKey,
   });
+  // Coba sendAndConfirm dulu. Kalau gagal, tx PERTAMA bisa saja sudah masuk.
+  // Cek listing on-chain sebelum kirim ulang — kirim ulang tx close yang
+  // sama = "already been processed" + loop expired (lihat log RUSH-SOL).
   let sig;
   try {
     sig = await sendAndConfirm(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
   } catch (e) {
-    // Fallback: kirim ulang dengan jalur durable (finalized + skipPreflight).
-    log("tx", `closeLimitOrder fallback durable (${e.message})`);
-    sig = await sendDurable(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+    await new Promise((r) => setTimeout(r, 2500));
+    const list = await pool.getLimitOrderByUserAndLbPair(wallet.publicKey).catch(() => []);
+    const still = (list || []).some((x) => x.publicKey.toString() === limitOrderAddress);
+    if (!still) {
+      sig = "already-closed";
+      log("tx", `closeLimitOrder ${limitOrderAddress.slice(0, 8)} sudah tertutup walau confirm gagal`);
+    } else {
+      // Fallback: kirim ulang dengan jalur durable (finalized + skipPreflight).
+      log("tx", `closeLimitOrder fallback durable (${e.message})`);
+      sig = await sendDurable(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+    }
   }
   invalidatePool(poolAddress);
   return { tx: sig };
