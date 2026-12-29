@@ -44,6 +44,38 @@ export const config = {
     maxBundlerPct: num(u.maxBundlerPct, 40),
     maxTop10Pct: num(u.maxTop10Pct, 60),
     enrichLimit: num(u.enrichLimit, 20),
+    // ── meridian-grade anti-scam (optional, all default off/null) ──
+    minOrganic: u.minOrganic === undefined ? 40 : num(u.minOrganic, 40),
+    minQuoteOrganic: u.minQuoteOrganic === undefined ? 40 : num(u.minQuoteOrganic, 40),
+    minFeeActiveTvlRatio: num(u.minFeeActiveTvlRatio, 0),
+    excludeHighSupplyConcentration: u.excludeHighSupplyConcentration !== false,
+    maxBundlePct: num(u.maxBundlePct, 40),
+    maxBotHoldersPct: num(u.maxBotHoldersPct, 30),
+    minBinStep: u.minBinStep === undefined ? 0 : num(u.minBinStep, 0),
+    maxBinStep: u.maxBinStep === undefined ? 1000 : num(u.maxBinStep, 1000),
+    allowedLaunchpads: Array.isArray(u.allowedLaunchpads) ? u.allowedLaunchpads : [],
+    blockedLaunchpads: Array.isArray(u.blockedLaunchpads) ? u.blockedLaunchpads : [],
+    gmgnEnrich: u.gmgnEnrich !== false,
+    timeframe: String(u.screeningTimeframe || "1h"),
+    category: String(u.screeningCategory || "trending"),
+  },
+
+  // ── GMGN anti-scam enrich (key: GMGN_API_KEY) ──
+  gmgn: {
+    apiKey: String(u.gmgnApiKey || process.env.GMGN_API_KEY || ""),
+    baseUrl: String(u.gmgnBaseUrl || "https://openapi.gmgn.ai"),
+    requestDelayMs: num(u.gmgnRequestDelayMs, 350),
+    maxRetries: num(u.gmgnMaxRetries, 2),
+    minHolders: num(u.gmgnMinHolders ?? u.minHolders, 300),
+    minTotalFeeSol: num(u.gmgnMinTotalFeeSol, 20),
+    maxTop10HolderRate: num(u.gmgnMaxTop10HolderRate, 0.6),
+    maxBundlerRate: num(u.gmgnMaxBundlerRate, 0.5),
+    maxRatTraderRate: num(u.gmgnMaxRatTraderRate, 0.2),
+    maxBotDegenRate: num(u.gmgnMaxBotDegenRate, 0.4),
+    maxDevTeamHoldRate: num(u.gmgnMaxDevTeamHoldRate, 0.05),
+    maxFreshWalletRate: u.gmgnMaxFreshWalletRate === undefined ? 0.3 : num(u.gmgnMaxFreshWalletRate, 0.3),
+    maxRugRatio: num(u.gmgnMaxRugRatio, 0.3),
+    maxSniperCount: num(u.gmgnMaxSniperCount, 20),
   },
 
   // ── Inti fitur: range order dipatok ke Supertrend ──
