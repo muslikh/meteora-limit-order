@@ -869,11 +869,15 @@ export async function runManagementCycle() {
     try {
       const { pool, price } = await loadPool(o.pool);
       const entry = Number(o.entryPrice || 0);
-      if (!(entry > 0) || !(price > 0)) continue;
+      // loadPool.price adalah harga RAW SDK (Y_raw/X_raw). entryPrice
+      // tersimpan sebagai harga HUMAN dari indikator. Sebelum patch, engine
+      // membandingkan raw vs human: TTWO 3501 vs 3.53 = +99,852% → TP palsu.
+      const priceHuman = humanPrice(price, pool.tokenX.mint.decimals, pool.tokenY.mint.decimals);
+      if (!(entry > 0) || !(priceHuman > 0)) continue;
 
       // PnL: untuk limit order native pakai settlement on-chain (uang nyata);
-      // kalau tidak tersedia, jatuh ke pergerakan harga pool.
-      let pnlPct = ((price - entry) / entry) * 100;
+      // kalau belum fully filled, fallback mark-to-market HUMAN.
+      let pnlPct = ((priceHuman - entry) / entry) * 100;
       let settlement = null;
       if (o.mode === "native") {
         settlement = await settlementOfNative(o).catch(() => null);
