@@ -19,6 +19,45 @@ const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const holderOf = (t) => num(t?.holders);
 const mcapOf = (t) => num(t?.market_cap ?? t?.fdv ?? 0);
 
+// Token yang BUKAN meme (stablecoin / blue-chip / RWA / wrapped) — selalu di-skip sebagai base.
+// Simbol dicek case-insensitive. Tambah via env EXCLUDE_SYMBOLS (koma).
+const DEFAULT_EXCLUDE = [
+  // stablecoin / fiat
+  "USDC", "USDT", "USDS", "USDE", "DAI", "FRAX", "PYUSD", "BUSD", "TUSD", "USD1",
+  "USDP", "GUSD", "LUSD", "USDY", "EURC", "XSGD", "FDUSD", "USDD", "USD0", "USDG",
+  // blue-chip / RWA / wrapped native
+  "SOL", "WSOL", "CBTC", "WBTC", "BBTC", "ETH", "WETH", "HYPE", "JUP", "WIF",
+  "BONK", "LINK", "AAVE", "ENA", "PENDLE", "ONDO", "SNX", "MKR", "LDO", "RPL",
+  "TBILL", "BZERO", "GPRO", "BSOL", "JITOSOL", "MNSOL", "STSOL", "LST", "AGLD",
+  // coin privacy / layer-1 / cross-chain (bukan meme)
+  "XMR", "NEAR", "WNEAR", "BTC", "ZBTC", "ANT", "ARB", "OP", "MATIC", "POL",
+  "DOT", "AVAX", "ATOM", "ADA", "DOGE", "SHIB", "PEPE", "FLOKI", "LTC", "XRP",
+  "BCH", "APT", "SUI", "SEI", "TIA", "INJ", "TON", "UNI", "SUSHI", "CAKE",
+  "CRV", "BAL", "GMX", "SNX2", "RUNE", "ORDI", "SATS", "MUBI", "AUCTION",
+  "NOIA", "ZEUS", "JTO", "JNS", "KMNO", "DRIFT", "PYTH", "WORMHOLE", "W",
+];
+const EXCLUDE_SYMBOLS = new Set(
+  [...DEFAULT_EXCLUDE, ...String(process.env.EXCLUDE_SYMBOLS || "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean)]
+);
+
+/** True kalau base token masuk daftar exclude (stable/RWA/blue-chip). */
+// Wrapped/bridged aset dikenal: wBTC, zBTC, cbBTC, nBTC, eETH, bSOL, rETH, sSOL, ySOL, tBTC ...
+// Prefix hanya dianggap "wrapped" kalau SISINYA = aset real (BTC/ETH/SOL/USDC/dst),
+// supaya token meme yang kebetulan diawali w/z/cb (misal WOJAK, ZEBRA) tidak ikut ke-exclude.
+const WRAP_SUFFIX = new Set([
+  "BTC", "ETH", "SOL", "USDC", "USDT", "USD", "NEAR", "ATOM", "AVAX", "DOT",
+  "LINK", "ARB", "OP", "MATIC", "POL", "TON", "SUI", "BCH", "LTC", "XRP",
+  "BNB", "HYPE", "JUP", "ADA", "TIA", "INJ", "SEI", "APT", "RUNE", "GMX",
+]);
+const isExcludedBase = (sym) => {
+  const u = String(sym || "").toUpperCase();
+  if (EXCLUDE_SYMBOLS.has(u)) return true;
+  // wrapped/WRAP/bridged variants: wBTC, zBTC, cbBTC, nBTC, eETH, bSOL ...
+  const m = u.match(/^(W|Z|CB|N|E|B|R|S|Y|T)([A-Z0-9]{2,})$/);
+  if (m && WRAP_SUFFIX.has(m[2])) return true;
+  return false;
+};
+
 /** Ambil kandidat pool DLMM sesuai filter config. */
 export async function screenPools({ limit = 20, pages = 10 } = {}) {
   const s = config.screening;
@@ -61,6 +100,12 @@ export async function screenPools({ limit = 20, pages = 10 } = {}) {
     if (quoteIsY) { base = x; quote = y; }
     else if (quoteIsX) { base = y; quote = x; }
     else { filtered.push({ name: p.name, reason: `quote tidak cocok (${xs}/${ys})` }); continue; }
+
+    // MODE MEME: jangan ambil stablecoin/RWA/blue-chip sebagai base.
+    if (isExcludedBase(base.symbol)) {
+      filtered.push({ name: p.name, reason: `exclude (${base.symbol} bukan meme)` });
+      continue;
+    }
 
     const mcap = mcapOf(base);
     const holders = holderOf(base);
