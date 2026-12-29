@@ -76,8 +76,10 @@ async function sendAndConfirm(tx, signers, label) {
   return sig;
 }
 
-export async function loadPool(poolAddress) {
-  if (poolCache.has(poolAddress)) return poolCache.get(poolAddress);
+const POOL_CACHE_TTL_MS = 15_000; // harga/activeBin basi bikin TP/SL salah baca
+export async function loadPool(poolAddress, { fresh = false } = {}) {
+  const hit = poolCache.get(poolAddress);
+  if (!fresh && hit && Date.now() - hit.at < POOL_CACHE_TTL_MS) return hit;
   const conn = getConnection();
   const pool = await DLMM.create(conn, new PublicKey(poolAddress));
   const activeBin = await pool.getActiveBin();

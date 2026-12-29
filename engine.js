@@ -415,9 +415,16 @@ export async function settlementOfNative(order) {
 
   const { pool, price } = await loadPool(poolAddress);
   const X = pool.tokenX.mint, Y = pool.tokenY.mint;
+  // settlementOfNative adalah fungsi pure-ish: order.quoteMint tidak selalu
+  // diisi saat deploy native, tapi engine deployOrder menyimpan totalDeposit.
+  // Jangan menebak quote dari dX/dY mentah (bug TDZ lama). Tentukan dari
+  // simbol wallet base asset via config, fallback ke sisi bertanda deposit.
   let qMint = String(order.quoteMint || "");
   if (!qMint) {
-    qMint = String(dY > 0 && !(dX > 0) ? Y.address : dX > 0 && !(dY > 0) ? X.address : Y.address);
+    const quoteSym = String(config.wallet.baseAsset || "SOL").toUpperCase();
+    const symOf = (t) => String(t?.mint?.symbol || "").toUpperCase();
+    if (symOf(X) === quoteSym) qMint = String(X.address);
+    else if (symOf(Y) === quoteSym) qMint = String(Y.address);
   }
   // harga human = quote per base (sudah dikoreksi desimal X vs Y)
   const priceXY = humanPrice(price, X.decimals, Y.decimals);
@@ -840,7 +847,14 @@ export async function runManagementCycle() {
       let settlement = null;
       if (o.mode === "native") {
         settlement = await settlementOfNative(o).catch(() => null);
-        if (settlement) pnlPct = settlement.returnedPct;
+        if (settlement) {
+          // returnedPct = (sisa quote dibatalkan + hasil swap) / deposit - 1.
+          // Kalau order BELUM fill penuh, angka ini didominasi sisa quote yang
+          // belum dipakai → selalu ~0%, bikin TP/SL tak pernah kena.
+          // Untuk order belum terisi penuh: pakai mark-to-market harga pool
+          // terhadap entry (konsisten dengan def PnL bot limit order).
+          if (Number(settlement.filledPct) >= 100) pnlPct = settlement.returnedPct;
+        }
       }
 
       // update trailing high
