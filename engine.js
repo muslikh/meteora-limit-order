@@ -492,15 +492,7 @@ export async function closeOrderManual(id, { swap = false, reason = "manual" } =
 
   // PnL REAL: kalau swap sukses, hitung dari quote yang benar2 kembali ke wallet
   // (bandingkan dengan deposit). Kalau swap tidak diminta/tidak ada, pakai settlement MTM.
-  let pnlPct = null;
-  if (swapRes && Number(swapRes.outAmount) > 0 && Number(swapRes.inAmount) > 0) {
-    // outAmount/inAmount = raw quote; hitung rasio terhadap deposit (quote unit)
-    const dep = Number(o.depositAmount || 0);
-    const dec = Number(o.quoteDecimals || 9);
-    const outUi = Number(swapRes.outAmount) / (10 ** dec);
-    if (dep > 0 && outUi > 0) pnlPct = ((outUi - dep) / dep) * 100;
-  }
-  if (pnlPct == null) pnlPct = settlement ? settlement.returnedPct : null;
+  const pnlPct = computeRealizedPnl(o, swapRes, settlement);
 
   const result = { txs: res.txs, pnlPct, settlement, swap: swapRes };
   closeOrder(o.id, reason, result);
@@ -524,6 +516,17 @@ async function walletBalanceForMint(conn, wallet, mint) {
     if (b && Number(b.value?.amount || 0) > 0) return { ata: a.pubkey, raw: b.value.amount, ui: b.value.uiAmount };
   }
   return null;
+}
+
+/** PnL realisasi dari hasil swap (kalau swap sukses), selain itu fallback settlement MTM. */
+function computeRealizedPnl(order, swapRes, settlement) {
+  if (swapRes && Number(swapRes.outAmount) > 0 && Number(swapRes.inAmount) > 0) {
+    const dep = Number(order.depositAmount || 0);
+    const dec = Number(order.quoteDecimals || 9);
+    const outUi = Number(swapRes.outAmount) / (10 ** dec);
+    if (dep > 0 && outUi > 0) return Number((((outUi - dep) / dep) * 100).toFixed(2));
+  }
+  return settlement && Number.isFinite(Number(settlement.returnedPct)) ? Number(settlement.returnedPct) : null;
 }
 
 /** Jual seluruh saldo token base milik pool ke quote (SOL/USDC) via Jupiter. */
@@ -859,11 +862,24 @@ export async function runManagementCycle() {
         const res = o.mode === "native"
           ? await closeNativeOrder({ poolAddress: o.pool, limitOrderAddress: o.limitOrder || o.position, order: o })
           : await closePosition({ positionAddress: o.position, poolAddress: o.pool });
-        const result = { txs: res.txs, pnlPct: Number(pnlPct.toFixed(2)), settlement };
+        // Auto-close juga harus menguangkan token base (swap) kalau diaktifkan,
+        // biar PnL yang dilaporkan = realisasi, bukan mark-to-market.
+        let swapRes = null, swapError = null;
+        if (config.exit.autoSwap && o.mode === "native") {
+          try {
+            swapRes = await swapBaseTokenToQuote(o);
+          } catch (e) {
+            swapError = e.message;
+            log("swap_error", `order #${o.id} ${o.name}: ${e.message}`);
+          }
+        }
+        const realizedPnl = computeRealizedPnl(o, swapRes, settlement);
+        const result = { txs: res.txs, pnlPct: realizedPnl, settlement, swap: swapRes, swapError };
         closeOrder(o.id, shouldClose, result);
-        reports.push({ id: o.id, name: o.name, closed: shouldClose, pnlPct: Number(pnlPct.toFixed(2)), txs: res.txs, settlement });
-        log("exit", `${o.name} closed by ${shouldClose} pnl ${pnlPct.toFixed(2)}%`);
-        await notifyClosed({ id: o.id, name: o.name, reason: shouldClose, pnlPct, txs: res.txs });
+        const pnlShow = realizedPnl != null ? Number(realizedPnl) : pnlPct;
+        reports.push({ id: o.id, name: o.name, closed: shouldClose, pnlPct: pnlShow, txs: res.txs, settlement, swapError });
+        log("exit", `${o.name} closed by ${shouldClose} pnl ${pnlShow}%${swapError ? ` (swap gagal: ${swapError})` : ""}`);
+        await notifyClosed({ id: o.id, name: o.name, reason: shouldClose, pnlPct: pnlShow, txs: res.txs, swap: swapRes, error: swapError });
       } else {
         reports.push({
           id: o.id, name: o.name, pnlPct: Number(pnlPct.toFixed(2)), highest: Number(highest.toFixed(2)),
