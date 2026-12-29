@@ -369,19 +369,39 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
   const txs = [];
   // Batch: refresh on-chain supaya hanya bin yang MASIH unfilled di-cancel.
   // Bin yang sudah terisi penuh akan error "InvalidCancelLimitOrderParameters".
-  const list = await getLimitOrdersNative(poolAddress).catch(() => []);
+  const list = await getLimitOrdersNative(poolAddress, { fresh: true }).catch(() => []);
   const mine = list.find((x) => x.limitOrder === limitOrderAddress);
   let binIds = (mine?.openBinIds || order?.openBinIds || order?.binIds || []).map((n) => Number(n));
   if (binIds.length) {
     log("exit", `cancel ${binIds.length} bin @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)}`);
-    const c = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
-    txs.push(c.tx);
+    try {
+      const c = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
+      txs.push(c.tx);
+    } catch (e) {
+      // expired ≠ gagal: cancel bisa sudah finalized on-chain. Kalau akun
+      // masih listed, retry; kalau sudah hilang, lanjut close.
+      const still = await getLimitOrdersNative(poolAddress, { fresh: true }).catch(() => []);
+      if (still.some((x) => x.limitOrder === limitOrderAddress)) {
+        const c2 = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
+        txs.push(c2.tx);
+      } else {
+        log("exit", `cancel ${limitOrderAddress.slice(0, 8)} sebenarnya sudah masuk (expired tapi finalized)`);
+      }
+    }
   }
   try {
     const cl = await closeLimitOrderNative({ poolAddress, limitOrderAddress });
     txs.push(cl.tx);
   } catch (e) {
     log("exit", `closeLimitOrderIfEmpty dilewati: ${e.message}`);
+  }
+  // VERIFIKASI: order boleh dianggap closed hanya kalau akunnya
+  // benar-benar hilang dari pool. Kalau masih ada, lempar error —
+  // management akan retry, bukan nyimpen "closed" palsu.
+  await new Promise((r) => setTimeout(r, 2500));
+  const recheck = await getLimitOrdersNative(poolAddress, { fresh: true }).catch(() => []);
+  if (recheck.some((x) => x.limitOrder === limitOrderAddress)) {
+    throw new Error(`closeNativeOrder: akun ${limitOrderAddress.slice(0, 8)} masih listed di pool setelah cancel+close`);
   }
   return { txs };
 }

@@ -202,26 +202,66 @@ export async function cancelLimitOrderNative({ poolAddress, limitOrderAddress, b
   return { tx: sig };
 }
 
+/**
+ * Kirim tx dengan blockhash FINALIZED + skipPreflight + retry tinggi.
+ * Pola ini yang terbukti lolos di RPC lambat: cancel/close dengan
+ * "confirmed" blockhash sering expired sebelum masuk block.
+ */
+async function sendDurable(tx, signers, label, { maxRetries = 15 } = {}) {
+  const conn = getPinnedConnection(process.env.RPC_URL);
+  if (config.ui?.dryRun) throw new Error(`DRY RUN — tx "${label || "tx"}" tidak dikirim`);
+  applyPriorityFee(tx);
+  tx.feePayer = getWallet().publicKey;
+  const bh = await conn.getLatestBlockhash("finalized");
+  tx.recentBlockhash = bh.blockhash;
+  tx.sign(...signers);
+  const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries });
+  log("tx", `${label || "tx"} sent ${sig}`);
+  try {
+    const r = await conn.confirmTransaction(
+      { signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight },
+      "confirmed",
+    );
+    if (r.value?.err) throw new Error(`tx gagal: ${JSON.stringify(r.value.err)}`);
+  } catch (e) {
+    // confirm timeout ≠ gagal: cek status sebelum nyerah
+    const st = await conn.getSignatureStatus(sig).catch(() => null);
+    if (st?.value?.confirmationStatus) {
+      log("tx", `${label || "tx"} masuk walau confirm timeout (${st.value.confirmationStatus})`);
+      return sig;
+    }
+    throw e;
+  }
+  return sig;
+}
+
 /** Tutup akun limit order kalau semua bin sudah kosong (reclaim rent). */
 export async function closeLimitOrderNative({ poolAddress, limitOrderAddress }) {
-  const { pool } = await loadPool(poolAddress);
+  const { pool } = await loadPool(poolAddress, { fresh: true });
   const wallet = getWallet();
   const tx = await pool.closeLimitOrderIfEmpty({
     limitOrder: new PublicKey(limitOrderAddress),
     owner: wallet.publicKey,
     rentReceiver: wallet.publicKey,
   });
-  const sig = await sendAndConfirm(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+  let sig;
+  try {
+    sig = await sendAndConfirm(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+  } catch (e) {
+    // Fallback: kirim ulang dengan jalur durable (finalized + skipPreflight).
+    log("tx", `closeLimitOrder fallback durable (${e.message})`);
+    sig = await sendDurable(tx, [wallet], `closeLimitOrder ${limitOrderAddress.slice(0, 8)}`);
+  }
   invalidatePool(poolAddress);
   return { tx: sig };
 }
 
 /** Daftar limit order milik wallet di satu pool. */
-export async function getLimitOrdersNative(poolAddress) {
+export async function getLimitOrdersNative(poolAddress, { fresh = false } = {}) {
   if (!poolAddress || typeof poolAddress !== "string" || poolAddress.length < 32) {
     throw new Error(`pool address tidak valid: ${poolAddress}`);
   }
-  const { pool } = await loadPool(poolAddress);
+  const { pool } = await loadPool(poolAddress, { fresh });
   const wallet = getWallet();
   const list = await pool.getLimitOrderByUserAndLbPair(wallet.publicKey).catch(() => []);
   return (list || []).map((x) => {
