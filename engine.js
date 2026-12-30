@@ -379,19 +379,28 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
   // Bin yang sudah terisi penuh akan error "InvalidCancelLimitOrderParameters".
   const list = await getLimitOrdersNative(poolAddress, { fresh: true }).catch(() => []);
   const mine = list.find((x) => x.limitOrder === limitOrderAddress);
-  // Cancel SEMUA bin yang masih berisi: unfilled (belum ke-swap) DAN filled
-  // (sudah ke-swap). Kalau cuma openBinIds, bin filled tertinggal →
-  // closeLimitOrderIfEmpty gagal terus → loop "masih listed" tiap 5 menit
-  // (bug RUSH-SOL: 3 bin filled 78-80 tidak pernah di-cancel 6 jam).
-  const filledBinIds = (mine?.limitOrderBinData || [])
-    .filter((b) => !b.empty && Number(b.swappedAmountX) + Number(b.swappedAmountY) > 0)
-    .map((b) => b.binId);
-  const unfilledBinIds = (mine?.openBinIds || order?.openBinIds || order?.binIds || []).map((n) => Number(n));
-  // WAJIB ascending: bin filled ada di atas (dekat active bin), bin unfilled di
-  // bawah -> gabungan tanpa sort = urutan turun = error 6107 (kasus CLAUDIA-SOL).
-  const binIds = [...new Set([...filledBinIds, ...unfilledBinIds])].map((n) => Number(n)).sort((a, b) => a - b);
+  // CLOSE = cancel SEMUA bin yang ada di akun limit order, bukan sebagian.
+  // Sumber daftar: binData on-chain (semua bin, apa pun statusnya) → fallback
+  // resolvedBinIds (absolut). JANGAN pernah pakai order.binIds (itu offset
+  // relatif thd activeBin → bukan bin id pool).
+  // Bin yang kelewatan -> akun tidak kosong -> closeLimitOrderIfEmpty gagal ->
+  // sisa bin nyangkut & kelihatan "masih terbuka" di Meteora.
+  const binData = mine?.limitOrderBinData || [];
+  const chainAll = (mine?.binIds || binData.map((b) => b.binId) || [])
+    .map((n) => Number(n)).filter((n) => Number.isFinite(n));
+  const chainAllFilled = binData
+    .filter((b) => !b.empty && Number(b.swappedAmountX) + Number(b.swappedAmountY) > 0).length;
+  const chainAllOpen = binData
+    .filter((b) => !b.empty && Number(b.unfilledAmountX) + Number(b.unfilledAmountY) > 0).length;
+  const fallbackIds = (order?.resolvedBinIds || []).map((n) => Number(n)).filter((n) => Number.isFinite(n));
+  const filledBinIds = binData
+    .filter((b) => !b.empty && Number(b.swappedAmountX) + Number(b.swappedAmountY) > 0).map((b) => Number(b.binId));
+  const unfilledBinIds = binData
+    .filter((b) => !b.empty && Number(b.unfilledAmountX) + Number(b.unfilledAmountY) > 0).map((b) => Number(b.binId));
+  // WAJIB ascending (program LB_CLMM: turun/acak = AnchorError 6107).
+  const binIds = [...new Set(chainAll.length ? chainAll : fallbackIds)].sort((a, b) => a - b);
   if (binIds.length) {
-    log("exit", `cancel ${binIds.length} bin @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)} (filled ${filledBinIds.length} + unfilled ${unfilledBinIds.length})`);
+    log("exit", `cancel ${binIds.length} bin (SEMUA) @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)} (filled ${chainAllFilled} + open ${chainAllOpen}, from ${chainAll.length ? "on-chain binData" : "resolvedBinIds"})`);
     try {
       const c = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds });
       txs.push(c.tx);
@@ -408,6 +417,23 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
     }
   } else {
     log("exit", `tidak ada bin berisi di ${limitOrderAddress.slice(0, 8)} — langsung close`);
+  }
+  // Belt-and-braces: kalau masih ada bin dengan sisa unfilled (cancel parsial),
+  // cancel sisanya SEBELUM close supaya akun benar-benar kosong.
+  for (let pass = 0; pass < 2; pass++) {
+    const fresh = await getLimitOrdersNative(poolAddress, { fresh: true }).catch(() => []);
+    const cur = fresh.find((x) => x.limitOrder === limitOrderAddress);
+    if (!cur) break;
+    const left = (cur.openBinIds || []).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+    if (!left.length) break;
+    log("exit", `cancel sisa ${left.length} bin @${left.join(",")} (pass ${pass + 2})`);
+    try {
+      const c3 = await cancelLimitOrderNative({ poolAddress, limitOrderAddress, binIds: left });
+      txs.push(c3.tx);
+    } catch (e) {
+      log("exit", `cancel sisa gagal: ${String(e.message).slice(0, 120)}`);
+      break;
+    }
   }
   try {
     const cl = await closeLimitOrderNative({ poolAddress, limitOrderAddress });
