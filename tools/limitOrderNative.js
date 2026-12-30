@@ -203,7 +203,10 @@ export async function cancelLimitOrderNative({ poolAddress, limitOrderAddress, b
     limitOrderPubkey: new PublicKey(limitOrderAddress),
     owner: wallet.publicKey,
     rentReceiver: wallet.publicKey,
-    binIds: (binIds || []).map((n) => Math.round(Number(n))),
+    // Program LB_CLMM mewajibkan bin_ids ASCENDING. Urutan turun/acak bikin
+    // AnchorError 6107 InvalidCancelLimitOrderParameters (terbukti via simulate:
+    // desc = 6107, asc = lolos). Sort + dedupe di sini supaya semua caller aman.
+    binIds: [...new Set((binIds || []).map((n) => Math.round(Number(n))))].sort((a, b) => a - b),
   });
   const signers = [wallet];
   const sig = await sendAndConfirm(tx, signers, `cancelLimitOrder ${limitOrderAddress.slice(0, 8)}`);

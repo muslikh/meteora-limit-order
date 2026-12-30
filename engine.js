@@ -26,12 +26,19 @@ const CLOSE_LABEL = {
 async function notifyClosed({ id, name, reason, pnlPct, txs = [], swap = null, error = null }) {
   try {
     const { sendMessage } = await import("./telegram.js");
-    const label = CLOSE_LABEL[reason] || reason || "Posisi ditutup";
+    // "close-error xN" = percobaan close GAGAL, posisi masih terbuka on-chain.
+    // Jangan pernah ditulis "Posisi ditutup" (bikin panik: di Meteora masih
+    // merah tapi dikira udah nutup).
+    const reasonStr = String(reason || "");
+    const isErr = reasonStr.startsWith("close-error");
+    const label = isErr ? "Gagal Tutup Posisi" : (CLOSE_LABEL[reasonStr] || reasonStr || "Posisi ditutup");
     const pnl = pnlPct != null && Number.isFinite(Number(pnlPct))
       ? (Number(pnlPct) >= 0 ? "\ud83d\udfe2 +" : "\ud83d\udd34 ") + Number(pnlPct).toFixed(2) + "%"
       : "-";
     const lines = [
-      `<b>Posisi ditutup</b> — ${label}`,
+      isErr
+        ? `<b>Close gagal</b> — ${label} (${reasonStr.replace("close-error ", "")}), posisi MASIH terbuka, retry otomatis`
+        : `<b>Posisi ditutup</b> — ${label}`,
       "",
       `#${id} <b>${name}</b>`,
       `PnL: ${pnl}`,
@@ -380,7 +387,9 @@ export async function closeNativeOrder({ poolAddress, limitOrderAddress, order =
     .filter((b) => !b.empty && Number(b.swappedAmountX) + Number(b.swappedAmountY) > 0)
     .map((b) => b.binId);
   const unfilledBinIds = (mine?.openBinIds || order?.openBinIds || order?.binIds || []).map((n) => Number(n));
-  const binIds = [...new Set([...filledBinIds, ...unfilledBinIds])].map((n) => Number(n));
+  // WAJIB ascending: bin filled ada di atas (dekat active bin), bin unfilled di
+  // bawah -> gabungan tanpa sort = urutan turun = error 6107 (kasus CLAUDIA-SOL).
+  const binIds = [...new Set([...filledBinIds, ...unfilledBinIds])].map((n) => Number(n)).sort((a, b) => a - b);
   if (binIds.length) {
     log("exit", `cancel ${binIds.length} bin @${binIds.join(",")} of ${limitOrderAddress.slice(0, 8)} (filled ${filledBinIds.length} + unfilled ${unfilledBinIds.length})`);
     try {
