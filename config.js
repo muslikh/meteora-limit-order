@@ -22,6 +22,8 @@ function readJsonIfExists(p) {
 
 const u = readJsonIfExists(USER_CONFIG_PATH);
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+// null = OFF (mis. stopLossPct: null untuk matikan SL). undefined/absen = pakai default.
+const numOrNull = (v, d) => (v === null ? null : num(v, d));
 const bool = (v, d) => (v === undefined ? d : !!v);
 
 export const config = {
@@ -117,11 +119,11 @@ export const config = {
   },
 
   exit: {
-    takeProfitPct: num(u.takeProfitPct, 10),
-    stopLossPct: num(u.stopLossPct, -5),
+    takeProfitPct: numOrNull(u.takeProfitPct, 10),
+    stopLossPct: numOrNull(u.stopLossPct, -5),
     trailingEnabled: bool(u.trailingEnabled, true),
-    trailingTriggerPct: num(u.trailingTriggerPct, 3),
-    trailingDropPct: num(u.trailingDropPct, 1.5),
+    trailingTriggerPct: numOrNull(u.trailingTriggerPct, 3),
+    trailingDropPct: numOrNull(u.trailingDropPct, 1.5),
     autoSwap: bool(u.autoSwap, true), // swap hasil saat close
     autoClaim: bool(u.autoClaim, false),
     minProfitSwapUsd: num(u.minProfitSwapUsd, 0.5),

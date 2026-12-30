@@ -749,8 +749,8 @@ export async function orderSnapshot(order) {
     rangeLow: null, rangeHigh: null, distancePct: null,
     filledPct: null, pnlPct: null, binsPlaced: order.binIds?.length ?? null,
     pnlQuote: null, pnlQuoteUnit: "SOL",
-    takeProfitPct: order.takeProfitPct != null ? Number(order.takeProfitPct) : Number(config.exit.takeProfitPct),
-    stopLossPct: order.stopLossPct != null ? Number(order.stopLossPct) : Number(config.exit.stopLossPct),
+    takeProfitPct: (order.takeProfitPct ?? config.exit.takeProfitPct) != null ? Number(order.takeProfitPct ?? config.exit.takeProfitPct) : null,
+    stopLossPct: (order.stopLossPct ?? config.exit.stopLossPct) != null ? Number(order.stopLossPct ?? config.exit.stopLossPct) : null,
     binsBelow: order.binsBelow, binsAbove: order.binsAbove, error: null,
   };
 
@@ -834,10 +834,14 @@ const qSym = String(order.quoteMint || "").toLowerCase() === String(pool.tokenY.
         const unfilled = Math.max(0, st.depositQuote - st.filledQuote);
         const fracFor = (targetPct) => (st.depositQuote * (1 + targetPct / 100) - unfilled) / st.filledQuote - 1;
         const tp = out.takeProfitPct, sl = out.stopLossPct;
-        out.tpMovePct = Number((fracFor(tp) * 100).toFixed(2));
-        out.slMovePct = Number((fracFor(sl) * 100).toFixed(2));
-        out.tpPrice = out.priceNow * (1 + fracFor(tp));
-        out.slPrice = out.priceNow * (1 + fracFor(sl));
+        if (tp != null) {
+          out.tpMovePct = Number((fracFor(tp) * 100).toFixed(2));
+          out.tpPrice = out.priceNow * (1 + fracFor(tp));
+        } else { out.tpMovePct = null; out.tpPrice = null; }
+        if (sl != null) {
+          out.slMovePct = Number((fracFor(sl) * 100).toFixed(2));
+          out.slPrice = out.priceNow * (1 + fracFor(sl));
+        } else { out.slMovePct = null; out.slPrice = null; }
       }
     }
     if (out.pnlPct == null && Number(order.entryPrice) > 0 && out.priceNow > 0) {
@@ -931,14 +935,19 @@ export async function runManagementCycle() {
       let highest = Math.max(Number(o.highestPnlPct || 0), pnlPct);
       if (highest !== o.highestPnlPct) await updateOrder(o.id, { highestPnlPct: highest });
 
-      // TP/SL per order (bisa diubah dari menu Manage), fallback ke config global
-      const tp = o.takeProfitPct != null ? Number(o.takeProfitPct) : Number(config.exit.takeProfitPct);
-      const sl = o.stopLossPct != null ? Number(o.stopLossPct) : Number(config.exit.stopLossPct);
+      // TP/SL per order (bisa diubah dari menu Manage), fallback ke config global.
+      // null = OFF. JANGAN pakai Number(null) -> 0: itu bikin SL "off" malah
+      // menutup posisi tiap kali pnl <= 0 (kasus TTWO-SOL #20, pnl -0.058%).
+      const pctOf = (v, fb) => { const x = v != null ? v : fb; return x == null ? null : Number(x); };
+      const tpRaw = pctOf(o.takeProfitPct, config.exit.takeProfitPct);
+      const slRaw = pctOf(o.stopLossPct, config.exit.stopLossPct);
+      const tp = Number.isFinite(tpRaw) ? tpRaw : null;
+      const sl = Number.isFinite(slRaw) ? slRaw : null;
 
       let shouldClose = null;
-      if (pnlPct >= tp) shouldClose = "takeProfit";
-      else if (pnlPct <= sl) shouldClose = "stopLoss";
-      else if (config.exit.trailingEnabled && highest >= config.exit.trailingTriggerPct && (highest - pnlPct) >= config.exit.trailingDropPct) {
+      if (tp != null && pnlPct >= tp) shouldClose = "takeProfit";
+      else if (sl != null && pnlPct <= sl) shouldClose = "stopLoss";
+      else if (config.exit.trailingEnabled && config.exit.trailingTriggerPct != null && highest >= config.exit.trailingTriggerPct && (highest - pnlPct) >= config.exit.trailingDropPct) {
         shouldClose = "trailing";
       }
 
