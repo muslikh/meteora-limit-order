@@ -142,11 +142,19 @@ export async function deployLimitBuy({ poolAddress, binsBelow, binsAbove = 0, am
   invalidatePool(poolAddress);
   log("deploy", `limit-buy ${poolAddress.slice(0, 8)} bins ${minBinId}→${maxBinId} amount ${amountBase} @ ${price}`);
 
+  // baseMint/quoteMint WAJIB dibawa ke record order: swapBaseTokenToQuote
+  // menentukannya dari sini. Tanpa ini swap menebak dari tokenX/tokenY +
+  // config, dan bisa salah arah kalau pool-nya USDC sementara config SOL.
+  const quoteToken = quoteIsY ? pool.tokenY : pool.tokenX;
+  const baseToken = quoteIsY ? pool.tokenX : pool.tokenY;
   return {
     position: newPosition.publicKey.toString(),
     pool: poolAddress,
     minBinId, maxBinId, binsBelow: binsBelowInt, binsAbove: binsAboveInt,
     activeBinId: activeBin.binId, binStep, price, amountBase, tx: sig,
+    baseMint: String(baseToken.mint.address),
+    quoteMint: String(quoteToken.mint.address),
+    quoteDecimals,
   };
 }
 

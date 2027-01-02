@@ -603,7 +603,7 @@ function computeRealizedPnl(order, swapRes, settlement) {
 }
 
 /** Jual seluruh saldo token base milik pool ke quote (SOL/USDC) via Jupiter. */
-async function swapBaseTokenToQuote(order) {
+export async function swapBaseTokenToQuote(order) {
   const { executeSwap, QUOTE_MINT } = await import("./tools/swap.js");
   const { getConnection } = await import("./tools/dlmm.js");
   const { pool } = await loadPool(order.pool);
@@ -958,7 +958,10 @@ export async function runManagementCycle() {
         // Auto-close juga harus menguangkan token base (swap) kalau diaktifkan,
         // biar PnL yang dilaporkan = realisasi, bukan mark-to-market.
         let swapRes = null, swapError = null;
-        if (config.exit.autoSwap && o.mode === "native") {
+        // autoSwap berlaku untuk SEMUA mode (native & lp): LP yang ditutup
+        // mengembalikan token base ke wallet juga, jadi wajib dijual biar PnL
+        // yang dilaporkan = realisasi.
+        if (config.exit.autoSwap) {
           try {
             swapRes = await swapBaseTokenToQuote(o);
           } catch (e) {
